@@ -1,0 +1,14 @@
+{
+  "name": "@chaosbyte/demo-target",
+  "version": "0.0.0",
+  "private": true,
+  "type": "module",
+  "description": "DELIBERATELY VULNERABLE test fixture. Never deploy. Loopback only.",
+  "scripts": {
+    "start": "node server.mjs"
+  },
+  "dependencies": {
+    "@chaosbyte/core": "0.1.0",
+    "@chaosbyte/next": "0.1.0"
+  }
+}

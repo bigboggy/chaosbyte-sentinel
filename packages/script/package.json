@@ -1,0 +1,16 @@
+{
+  "name": "@chaosbyte/script",
+  "version": "0.1.0",
+  "private": true,
+  "type": "module",
+  "description": "ChaosByte Sentinel tier-1 browser collector (cb.js)",
+  "files": [
+    "dist"
+  ],
+  "scripts": {
+    "build": "node build.mjs"
+  },
+  "dependencies": {
+    "@chaosbyte/core": "0.1.0"
+  }
+}

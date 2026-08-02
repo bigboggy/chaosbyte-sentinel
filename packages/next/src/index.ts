@@ -1,0 +1,538 @@
+import {
+  WIRE_VERSION,
+  attempt,
+  clientIp,
+  clip,
+  fitEvent,
+  guard,
+  now,
+  randomId,
+  redactPath,
+  redactQuery,
+  safeClientId,
+  safeHeaderNames,
+  safeStringify,
+  serverTransport,
+  FIELD_CAPS,
+  MAX_BATCH_EVENTS,
+  type HeaderOrderSource,
+  type IngestBatch,
+  type TrafficEvent,
+} from '@chaosbyte/core'
+
+/**
+ * Tier 2 — the server-side collector.
+ *
+ * This is the actual product. It sees every request the server sees, including
+ * the ones no browser ever makes: `/.env`, `/.git/HEAD`, the 404 catch-all
+ * where the highest-signal probes land. Tier 1 exists to sell this.
+ *
+ * THE EDGE CONSTRAINT, and why the queue is inverted here.
+ *
+ * Next.js middleware may run in an edge isolate: no `setTimeout` that outlives
+ * the invocation, no guarantee the same isolate handles the next request, and
+ * any promise not handed to `waitUntil` may be killed the moment the response
+ * is returned. A conventional "buffer and flush on a timer" queue does not
+ * merely perform badly there — it silently loses everything, because the
+ * timer's isolate is gone before it fires.
+ *
+ * So the model is inverted. Each invocation builds its event, appends it to a
+ * module-scope buffer, and then ALWAYS drains the entire buffer into one POST
+ * handed to a scheduler. The buffer is never left with residue across
+ * invocations; it exists only so that concurrent requests sharing one warm
+ * isolate coalesce into a single request instead of N. Correctness does not
+ * depend on the isolate surviving, only efficiency does.
+ *
+ * `createNodeMiddleware` (in `./node`) is the opposite environment — a
+ * long-lived process — and uses the real timer-driven queue from core.
+ *
+ * TWO THINGS THIS TIER STRUCTURALLY CANNOT DO, stated here rather than left to
+ * be discovered later:
+ *
+ *  1. It cannot see wire header order. In Next >= 15 the middleware parameter
+ *     is a `NextRequest`, i.e. a Fetch `Request`, in BOTH the edge and the
+ *     Node.js runtimes — and in Next 16, where the convention is renamed to
+ *     `proxy.ts` and defaults to the Node runtime, the `runtime` option throws
+ *     if you try to change it. The Fetch specification mandates sorted
+ *     iteration of `Headers`, so `req.rawHeaders` is not reachable from here in
+ *     any configuration. Events are stamped `headerOrder: 'sorted'` and the API
+ *     declines to match them against its wire-order table. `headerOrderHeader`
+ *     is the escape hatch.
+ *  2. It cannot see the response status. See `createMiddleware`.
+ */
+
+/** Injected by `createMiddleware` when `correlate` is on. Read by `reportStatus`. */
+export const RID_HEADER = 'x-cb-rid'
+export const PATH_HEADER = 'x-cb-path'
+export const METHOD_HEADER = 'x-cb-method'
+
+/**
+ * Default name of the header an upstream proxy uses to hand us the real wire
+ * order. The `x-cb-` prefix is deliberate: the API's `normalizeHeaderNames`
+ * drops every `x-cb-*` name before hashing, so the escape hatch cannot pollute
+ * the fingerprint it exists to restore.
+ */
+export const DEFAULT_HEADER_ORDER_HEADER = 'x-cb-header-order'
+
+export interface SentinelOptions {
+  /** `cbp_live_…`. Public; travels in the body. */
+  siteKey: string
+  /** `cbs_live_…`. Server-side only. Its presence is what makes events attested. */
+  ingestSecret?: string
+  /** Absolute ingest URL. */
+  endpoint: string
+  /** Proxy hops that append to `x-forwarded-for`. One Caddy or one Vercel = 1. */
+  trustedProxyHops?: number
+  trustCloudflare?: boolean
+  /** Paths never reported. Defaults cover Next.js internals and health checks. */
+  ignore?: RegExp[]
+  /**
+   * Coalesce across a warm isolate before draining. Off by default: the
+   * always-drain path is the one whose correctness does not depend on isolate
+   * lifetime, and it is the safe thing to ship as a default.
+   */
+  batch?: { maxEvents: number }
+  /**
+   * Transport timeout. Delivery is scheduled off the response path, so this
+   * bounds a background fetch rather than a customer's render — but a shorter
+   * value still frees a serverless invocation sooner.
+   */
+  timeoutMs?: number
+  /**
+   * Header carrying an upstream-captured wire order, comma separated.
+   *
+   * The only way a hosted-Next customer gets `tool_fingerprint` at all, because
+   * the runtime cannot produce wire order itself. One line in nginx/Caddy or a
+   * CDN worker produces it; events then carry `headerOrder: 'proxy'`.
+   */
+  headerOrderHeader?: string
+  /**
+   * Scheduler for delivery, normally `after` from `next/server`.
+   *
+   * Passed in rather than imported so this package keeps its zero-dependency-
+   * on-`next` property: a collector that imports the framework it instruments
+   * cannot also be the Express collector, and pins a peer version for no gain.
+   */
+  after?: (fn: () => void) => void
+  /**
+   * Propagate a correlation id to the render layer so a deferred 401/403/404
+   * can be rejoined to the request that produced it. Requires `nextResponse`.
+   *
+   * OFF BY DEFAULT because it changes the middleware's return value from
+   * `undefined` to a `NextResponse`. That is the documented, non-routing-
+   * affecting use of `NextResponse.next({ request: { headers } })`, but it is
+   * still the difference between "this collector cannot touch the request" and
+   * "this collector adds three headers to it", and that is the customer's call.
+   */
+  correlate?: boolean
+  /** `NextResponse` from `next/server`. Only read when `correlate` is on. */
+  nextResponse?: NextResponseLike
+}
+
+const DEFAULT_IGNORE = [/^\/_next\//, /^\/__nextjs/, /^\/favicon\.ico$/, /^\/api\/health$/]
+
+/**
+ * Marker cookie set by the tier-1 script. Its presence is `jsExec`.
+ *
+ * Anchored rather than a substring test: `'xcb_js=1'.includes('cb_js=1')` is
+ * true, so the old check read a marker cookie out of any cookie whose name
+ * merely ended in `cb_js`. It fails in the suppressing direction — a false
+ * `jsExec: true` switches `no_js_execution` OFF — but a signal that can be
+ * turned off by an unrelated cookie name is not a signal.
+ */
+const JS_COOKIE = /(?:^|;\s*)cb_js=1(?:\s*;|\s*$)/
+
+/** Client-id cookie set by the tier-1 script. One spelling across both tiers. */
+const CID_COOKIE = /(?:^|;\s*)cb_cid=([^;]*)/
+
+/**
+ * Module-scope coalescing buffer.
+ *
+ * Read the file header before assuming this is a queue. It is drained in the
+ * same invocation that appends to it, every time. `reportStatus` shares it, so
+ * a 404 flood coalesces into batches instead of one POST per probe.
+ */
+let pending: TrafficEvent[] = []
+let seq = 0
+
+/** Minimal structural types, so this package does not depend on `next`. */
+interface MinimalRequest {
+  method: string
+  url: string
+  headers: { get(name: string): string | null }
+}
+interface FetchEventLike {
+  waitUntil(promise: Promise<unknown>): void
+}
+interface NextResponseLike {
+  next(init?: { request?: { headers: Headers } }): unknown
+}
+
+/**
+ * Build the wire event for one request.
+ *
+ * Header NAMES are captured and values never are — the ordering is the tool
+ * fingerprint, and it is the one signal that survives a spoofed User-Agent.
+ * What can honestly be claimed about that ordering is recorded in `headerOrder`.
+ */
+const buildEvent = guard(
+  'next.buildEvent',
+  (request: MinimalRequest, options: SentinelOptions): TrafficEvent | null => {
+    const url = new URL(request.url)
+    if ((options.ignore ?? DEFAULT_IGNORE).some((pattern) => pattern.test(url.pathname))) {
+      return null
+    }
+
+    const names: string[] = []
+    let headerOrder: HeaderOrderSource = 'sorted'
+
+    const upstream = request.headers.get(options.headerOrderHeader ?? DEFAULT_HEADER_ORDER_HEADER)
+    if (upstream) {
+      attempt('next.headerOrderHeader', () => {
+        for (const name of upstream.split(',')) names.push(name)
+      })
+      headerOrder = 'proxy'
+    } else {
+      // MEASURED, and the comment that stood here was wrong for the life of the
+      // package. It claimed "`Headers` is iterable in insertion order, which for
+      // an incoming request is wire order". The Fetch specification sorts on
+      // iteration: a `Headers` filled host,user-agent,accept and one filled
+      // accept,host,user-agent both iterate as accept,host,user-agent.
+      //
+      // The cost is exact. On the API side sha256('host|user-agent|accept')
+      // truncated to 12 hex is e1a527ca6dfd, which is curl's real entry in the
+      // generated fingerprint table; the alphabetised form hashes to
+      // 1a11e4949212, which matches nothing. And matching nothing is the good
+      // case — a brute force over all 65 535 subsets of a 16-name vocabulary
+      // found two alphabetised SETS that collide with real entries: {host} with
+      // nuclei, and {connection, host, user-agent} with nikto, whose captured
+      // wire order happens to already be alphabetical. A sorted list is
+      // therefore not a weak signal but a wrong one, and it is the `headerOrder`
+      // field rather than any cleverness here that stops the server acting on it.
+      const iterable = request.headers as unknown as Iterable<[string, string]>
+      attempt('next.headerNames', () => {
+        for (const [name] of iterable) names.push(name)
+      })
+    }
+
+    const cookie = request.headers.get('cookie') ?? ''
+
+    const event: TrafficEvent = {
+      ts: now(),
+      seq: 0,
+      kind: 'request',
+      method: clip(request.method, FIELD_CAPS.method) ?? 'GET',
+      path: redactPath(clip(url.pathname, FIELD_CAPS.path) ?? '/'),
+      ua: clip(request.headers.get('user-agent'), FIELD_CAPS.ua),
+      // Observed, never asserted by the browser: this is what makes
+      // `no_js_execution` unforgeable by a holder of the public site key.
+      jsExec: JS_COOKIE.test(cookie),
+    }
+
+    // Paired, always. `headerOrder` describes `headerNames` and is meaningless
+    // without it, so neither is ever set alone.
+    const headerNames = safeHeaderNames(names)
+    if (headerNames.length > 0) {
+      event.headerNames = headerNames
+      event.headerOrder = headerOrder
+    }
+
+    const referer = clip(request.headers.get('referer'), FIELD_CAPS.referer)
+    if (referer) event.referer = redactPath(referer)
+    const contentType = clip(request.headers.get('content-type'), FIELD_CAPS.contentType)
+    if (contentType) event.contentType = contentType
+
+    const query = redactQuery(url.searchParams)
+    if (Object.keys(query).length > 0) event.query = query
+
+    // Carried so the API can join a tier-1 beacon to this request; it is an
+    // attribute, never an identity key. Validated rather than merely clipped:
+    // the value comes from a cookie the VISITOR sent and is rendered into
+    // detection evidence, so it must not be able to carry a message.
+    const clientId = safeClientId(CID_COOKIE.exec(cookie)?.[1])
+    if (clientId) event.clientId = clientId
+
+    // Resolved here rather than server-side because only the customer's
+    // deployment knows how many proxies sit in front of it — and because the
+    // server CANNOT do it: the ingest POST originates from the customer's own
+    // infrastructure, so the connection address the API sees is identical for
+    // every visitor. Sending this is the difference between per-actor scoring
+    // and one actor per deployment.
+    //
+    // There is no socket address at this layer, so a request arriving with no
+    // forwarding chain yields nothing and the field is omitted. That is honest:
+    // the API then falls back to the connection address, which for this tier is
+    // wrong, but is no worse than not sending the field at all.
+    const ip = clip(
+      clientIp(request.headers, '', {
+        trustedProxyHops: options.trustedProxyHops,
+        trustCloudflare: options.trustCloudflare,
+      }),
+      FIELD_CAPS.ip
+    )
+    if (ip) event.ip = ip
+
+    // Minted unconditionally, so a customer who later turns on `correlate` or
+    // adds a route-handler wrapper does not also have to redeploy middleware.
+    event.rid = randomId(8)
+
+    return fitEvent(event)
+  },
+  null
+)
+
+/** Serialise and POST one batch. Never throws; failures are simply lost. */
+async function deliver(events: TrafficEvent[], options: SentinelOptions): Promise<void> {
+  if (events.length === 0) return
+  const batch: IngestBatch = {
+    v: WIRE_VERSION,
+    siteKey: options.siteKey,
+    tier: 'sdk',
+    collector: '@chaosbyte/next@0.1.0',
+    events,
+  }
+  const body = safeStringify(batch)
+  if (body === null) return
+
+  const transport = serverTransport(options.ingestSecret ?? null, options.timeoutMs)
+  try {
+    await transport.send(options.endpoint, body)
+  } catch {
+    // At-most-once. A dropped batch is data we no longer have; a retry loop
+    // inside a customer's request path would be worse.
+  }
+}
+
+/**
+ * Hand a delivery to whatever will outlive this invocation.
+ *
+ * Preference order, and the reason for it: `after` is the only mechanism
+ * defined to run once the response is finished on every Next deployment target;
+ * `waitUntil` extends the invocation but exists only where a `FetchEvent` was
+ * handed to us; bare fire-and-forget works in a long-lived process and may be
+ * killed early on a serverless one.
+ *
+ * Being killed early loses the batch. That is the correct failure for
+ * at-most-once telemetry — the alternative, awaiting, adds our network latency
+ * to a customer's response, which is the thing this package promises never to do.
+ */
+function schedule(
+  run: () => Promise<void>,
+  options: SentinelOptions,
+  fetchEvent?: FetchEventLike
+): void {
+  if (typeof options.after === 'function') {
+    // `run` is invoked at most once from here. If `after` itself throws we DROP
+    // rather than fall through to a second path: at-most-once is a contract, and
+    // a duplicated batch corrupts exactly the rate-shaped signals the product
+    // depends on.
+    attempt('next.schedule.after', () => {
+      options.after?.(() => {
+        void run()
+      })
+    })
+    return
+  }
+
+  // Created exactly once, before any handover can fail.
+  const promise = run()
+  if (fetchEvent && typeof fetchEvent.waitUntil === 'function') {
+    attempt('next.schedule.waitUntil', () => fetchEvent.waitUntil(promise))
+  }
+  void promise
+}
+
+/** Take the buffer and ship it, once the coalescing threshold is reached. */
+function drain(options: SentinelOptions, fetchEvent?: FetchEventLike): void {
+  const threshold = options.batch?.maxEvents ?? 1
+  if (pending.length < threshold) return
+
+  // Take the whole buffer and reset it BEFORE anything can await, so a
+  // concurrent invocation on the same isolate cannot send these twice.
+  const batch = pending.splice(0, MAX_BATCH_EVENTS)
+  pending = pending.slice(0)
+
+  schedule(() => deliver(batch, options), options, fetchEvent)
+}
+
+/**
+ * Record one request and hand the delivery off.
+ *
+ * Returns immediately with the correlation id, or null. The customer's response
+ * is never delayed by us: the only thing that happens inline is building a small
+ * object and appending it to an array.
+ */
+export const recordRequest = guard(
+  'next.recordRequest',
+  (
+    request: MinimalRequest,
+    event: FetchEventLike | undefined,
+    options: SentinelOptions
+  ): string | null => {
+    const built = buildEvent(request, options)
+    if (!built) return null
+
+    built.seq = ++seq
+    pending.push(built)
+    drain(options, event)
+
+    return built.rid ?? null
+  },
+  null
+)
+
+/**
+ * Attach the correlation headers without changing routing.
+ *
+ * `NextResponse.next({ request: { headers } })` is the documented way to add
+ * request headers from middleware; it continues the chain untouched. All three
+ * names are `x-cb-*`, which the API drops before hashing header order, so adding
+ * them cannot corrupt the fingerprint of the very request they describe.
+ */
+const correlated = guard(
+  'next.correlate',
+  (request: MinimalRequest, rid: string, options: SentinelOptions): unknown => {
+    if (!options.nextResponse) return undefined
+    const headers = new Headers(request.headers as unknown as HeadersInit)
+    headers.set(RID_HEADER, rid)
+    headers.set(PATH_HEADER, new URL(request.url).pathname)
+    headers.set(METHOD_HEADER, request.method)
+    return options.nextResponse.next({ request: { headers } })
+  },
+  undefined
+)
+
+/**
+ * The exported middleware factory.
+ *
+ * ```ts
+ * // middleware.ts (Next 15) — or proxy.ts, exporting `proxy`, in Next 16
+ * export const middleware = createMiddleware({ siteKey: '…', endpoint: '…' })
+ * export const config = { matcher: '/:path*' }
+ * ```
+ *
+ * The matcher deliberately covers everything: the 404 catch-all is where the
+ * highest-signal probes land, and a matcher that only covers real routes would
+ * miss every one of them.
+ *
+ * WHAT THIS ALONE CANNOT GIVE YOU, said plainly, because the gap is not
+ * recoverable and pretending otherwise wastes a customer's time.
+ *
+ * Middleware runs BEFORE the route resolves, so it never learns the status. 401
+ * and 403 are invisible to it, and `pivot_403` — a refusal followed within
+ * seconds by a sibling path, one of the three signals a per-request WAF
+ * structurally cannot produce — CANNOT FIRE from the middleware on its own. No
+ * option on this object changes that. It is a property of where Next runs this
+ * code, not of how this code is written.
+ *
+ * To make it fire, the status has to come from a layer that knows it:
+ *
+ *   - `app/not-found.tsx`      → `reportStatus(h, '', 404, opts)`   (404s)
+ *   - a route-handler wrapper  → `reportStatus(…, res.status, …)`   (401/403)
+ *   - `unauthorized()` / `forbidden()` and their file conventions, if the
+ *     customer has `experimental.authInterrupts` on — still experimental
+ *     upstream, so treat it as opportunistic rather than as the plan
+ *   - or `createNodeMiddleware` from `./node` on a custom server, which sees
+ *     the true status of every request and needs none of the above
+ *
+ * Turn on `correlate` so those deferred statuses can be rejoined to the request
+ * that produced them; without it they arrive as unattached observations.
+ */
+export function createMiddleware(options: SentinelOptions) {
+  return function middleware(request: MinimalRequest, event?: FetchEventLike): unknown {
+    const rid = recordRequest(request, event, options)
+
+    // Returning undefined lets Next.js continue the chain untouched. This
+    // middleware never rewrites, redirects or blocks — a telemetry collector
+    // that can change routing is a telemetry collector that can break a site.
+    if (!options.correlate || !rid) return undefined
+    return correlated(request, rid, options)
+  }
+}
+
+/**
+ * Report a status observed after the route resolved.
+ *
+ * SYNCHRONOUS AND VOID BY DESIGN. The previous shape of this entry point was an
+ * unguarded `async function` that did `await deliver(...)` inline in the
+ * customer's 404 render, against a transport with a five-second timeout — a
+ * telemetry call that could add five seconds to somebody's page, and that threw
+ * straight into their render if a host object misbehaved. Returning void removes
+ * the foot-gun structurally rather than documenting it; the `guard` wrapper
+ * removes the other half.
+ *
+ * ```tsx
+ * // app/not-found.tsx
+ * import { headers } from 'next/headers'
+ * import { after } from 'next/server'
+ * import { reportStatus } from '@chaosbyte/next'
+ *
+ * export default async function NotFound() {
+ *   const h = await headers()
+ *   after(() => reportStatus(h, '', 404, sentinel))
+ *   return <YourExisting404 />
+ * }
+ * ```
+ *
+ * Pass `''` for `path` to take it from the `x-cb-path` header the middleware
+ * injects — `not-found.tsx` has no other way to learn which URL was requested.
+ *
+ * Calling `headers()` opts the page into dynamic rendering. That is a real cost
+ * and it is the customer's to accept, which is why this is a separate opt-in
+ * export rather than something the middleware does on their behalf.
+ */
+export const reportStatus = guard(
+  'next.reportStatus',
+  (
+    headers: { get(name: string): string | null },
+    path: string,
+    status: number,
+    options: SentinelOptions
+  ): void => {
+    if (!Number.isInteger(status) || status < 100 || status > 599) return
+
+    const resolved =
+      clip(path, FIELD_CAPS.path) ?? clip(headers.get(PATH_HEADER), FIELD_CAPS.path) ?? '/'
+
+    const event: TrafficEvent = {
+      ts: now(),
+      seq: ++seq,
+      kind: 'status',
+      method: clip(headers.get(METHOD_HEADER), FIELD_CAPS.method)?.toUpperCase() ?? 'GET',
+      path: redactPath(resolved),
+      status,
+      ua: clip(headers.get('user-agent'), FIELD_CAPS.ua),
+    }
+
+    // The whole point of a status event. Without it the API sees an unattached
+    // 403 and the pivot state machine has nothing to arm on.
+    const rid = clip(headers.get(RID_HEADER), FIELD_CAPS.rid)
+    if (rid) event.rid = rid
+
+    const fitted = fitEvent(event)
+    if (!fitted) return
+
+    // Shares the coalescing buffer with `recordRequest`, so a 404 flood becomes
+    // batches rather than one POST per probe.
+    pending.push(fitted)
+    drain(options)
+  },
+  undefined
+)
+
+/**
+ * Report a 404 from `app/not-found.tsx`.
+ *
+ * @deprecated Use `reportStatus(headers, path, 404, options)`. Kept because the
+ * old signature returned a promise and existing call sites may `await` it —
+ * awaiting `undefined` is harmless, so this stays source-compatible.
+ */
+export const reportNotFound = guard(
+  'next.reportNotFound',
+  (headers: { get(name: string): string | null }, path: string, options: SentinelOptions): void => {
+    reportStatus(headers, path, 404, options)
+  },
+  undefined
+)
+
+export type { MinimalRequest, FetchEventLike, NextResponseLike }
