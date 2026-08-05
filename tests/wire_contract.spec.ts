@@ -236,3 +236,78 @@ describe('client IP', () => {
     expect(normalizeIp('203.0.113.9:5432')).toBe('203.0.113.9')
   })
 })
+
+/**
+ * Client IP resolution, which is a security boundary rather than a convenience.
+ *
+ * `X-Forwarded-For` is APPENDED to by each proxy, so `chain[0]` is whatever the
+ * original client sent and is fully attacker supplied. Every per-actor counter,
+ * every rate limit and every future blocklist is keyed on the address this
+ * function returns, so reading `chain[0]` means anyone can be anyone.
+ *
+ * The old fallback was literally `chain[index] ?? chain[0]!`, which fired on
+ * BOTH out-of-range directions — a chain shorter than the configured topology,
+ * and `trustedProxyHops: 0`. The second is the documented setting for an app
+ * with no proxy in front of it, so following the instructions produced
+ * 100%-attacker-chosen addresses on every request.
+ */
+describe('client IP resolution', () => {
+  const headers = (xff: string | null) => ({
+    get: (name: string) => (name.toLowerCase() === 'x-forwarded-for' ? xff : null),
+  })
+
+  it('is right-anchored: one trusted hop reads the last entry', () => {
+    expect(clientIp(headers('6.6.6.6, 9.9.9.9'), '10.0.0.5')).toBe('9.9.9.9')
+  })
+
+  it('reads the client through two trusted hops', () => {
+    expect(clientIp(headers('203.0.113.7, 172.68.1.1'), '10.0.0.5', { trustedProxyHops: 2 })).toBe(
+      '203.0.113.7'
+    )
+  })
+
+  it('falls back to the socket when the chain is SHORTER than the topology', () => {
+    // An attacker who found the origin and bypassed the front proxy. The
+    // header cannot be trusted, so none of it is used.
+    expect(clientIp(headers('203.0.113.66'), '10.0.0.5', { trustedProxyHops: 2 })).toBe('10.0.0.5')
+    expect(clientIp(headers('evil-1, evil-2'), '10.0.0.5', { trustedProxyHops: 3 })).toBe(
+      '10.0.0.5'
+    )
+  })
+
+  it('trusts NOTHING in the header at zero hops — the directly-exposed case', () => {
+    // `trustedProxyHops: 0` means "no proxy appends to this chain", so every
+    // entry present was written by the client. The socket is the only truth.
+    expect(clientIp(headers('6.6.6.6, 9.9.9.9'), '10.0.0.5', { trustedProxyHops: 0 })).toBe(
+      '10.0.0.5'
+    )
+    expect(clientIp(headers('6.6.6.6'), '198.51.100.9', { trustedProxyHops: 0 })).toBe(
+      '198.51.100.9'
+    )
+  })
+
+  it('never returns the leftmost entry when the index is out of range', () => {
+    /**
+     * The bound, stated precisely. `chain[0]` is a legitimate answer when the
+     * chain length EQUALS the hop count — two trusted proxies appended, so the
+     * first entry really is the client, and `hops: 2` below is that case. What
+     * must never happen is reaching `chain[0]` as a FALLBACK, which is what the
+     * old `?? chain[0]!` did for every other value of `hops`.
+     */
+    const spoofed = '6.6.6.6'
+    for (const hops of [0, 3, 9]) {
+      const resolved = clientIp(headers(`${spoofed}, 9.9.9.9`), '10.0.0.5', {
+        trustedProxyHops: hops,
+      })
+      expect(resolved).toBe('10.0.0.5')
+    }
+    // The in-range case, for contrast: this one is correct, not a fallback.
+    expect(clientIp(headers(`${spoofed}, 9.9.9.9`), '10.0.0.5', { trustedProxyHops: 2 })).toBe(
+      spoofed
+    )
+  })
+
+  it('uses the socket address when there is no forwarding header at all', () => {
+    expect(clientIp(headers(null), '198.51.100.9')).toBe('198.51.100.9')
+  })
+})

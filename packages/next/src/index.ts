@@ -282,6 +282,22 @@ const buildEvent = guard(
   null
 )
 
+/**
+ * Suppression state for this isolate.
+ *
+ * `EventQueue` — which the Node collector uses — consumes every action in the
+ * response→action table. This path did not: it awaited the send and threw the
+ * `SendResult` away, so a 401 from a mistyped `CHAOSBYTE_INGEST_SECRET` bought
+ * one failed outbound fetch per inbound request, forever, from inside the
+ * customer's request path. The server says "stop" precisely so that stops.
+ *
+ * Per-isolate rather than global, exactly like `pending`: a cold start
+ * re-attempts once, which is the honest cost of not being able to persist
+ * anything across isolates.
+ */
+let stopped = false
+let holdUntil = 0
+
 /** Serialise and POST one batch. Never throws; failures are simply lost. */
 async function deliver(events: TrafficEvent[], options: SentinelOptions): Promise<void> {
   if (events.length === 0) return
@@ -296,11 +312,39 @@ async function deliver(events: TrafficEvent[], options: SentinelOptions): Promis
   if (body === null) return
 
   const transport = serverTransport(options.ingestSecret ?? null, options.timeoutMs)
+
+  let result
   try {
-    await transport.send(options.endpoint, body)
+    result = await transport.send(options.endpoint, body)
   } catch {
     // At-most-once. A dropped batch is data we no longer have; a retry loop
-    // inside a customer's request path would be worse.
+    // inside a customer's request path would be worse. A network failure is
+    // not evidence about the credential, so it does not arm the breaker here —
+    // the endpoint may simply be briefly unreachable.
+    return
+  }
+
+  const { action, retryAfterMs } = result.decision
+  switch (action) {
+    case 'stop':
+    case 'stop_permanently':
+      // Wrong credential, or this build is too old. More requests cannot help
+      // and only add load to a service that has already refused.
+      stopped = true
+      pending = []
+      return
+    case 'hold':
+    case 'hold_day':
+      holdUntil = now() + retryAfterMs
+      return
+    case 'backoff':
+      // 5xx with no Retry-After. A flat minute rather than the queue's
+      // escalating ladder: there is no durable failure count across isolates
+      // to escalate, and guessing longer would silence a site through a blip.
+      holdUntil = now() + (retryAfterMs || 60_000)
+      return
+    default:
+      return
   }
 }
 
@@ -345,6 +389,14 @@ function schedule(
 
 /** Take the buffer and ship it, once the coalescing threshold is reached. */
 function drain(options: SentinelOptions, fetchEvent?: FetchEventLike): void {
+  // Checked HERE rather than inside `deliver` so a suppressed collector does
+  // not pay for a scheduler handover and a JSON serialisation per request.
+  if (stopped) {
+    pending = []
+    return
+  }
+  if (now() < holdUntil) return
+
   const threshold = options.batch?.maxEvents ?? 1
   if (pending.length < threshold) return
 
