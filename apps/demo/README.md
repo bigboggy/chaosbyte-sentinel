@@ -76,7 +76,7 @@ fingerprint table match a real tool rather than an alphabetised list.
 Packaging interlocks, so it cannot leak out by accident:
 
 - `"private": true`, no `files` entry, no `Dockerfile`.
-- Not in the `chaosbyte-deploy` rsync list, and `chaosbyte-target` is not a
+- Not in the `chaosbyte-deploy` rsync list, and `chaosbyte-sentinel` is not a
   deployed repository at all.
 
 ## Running it

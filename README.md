@@ -1,4 +1,4 @@
-# chaosbyte-target
+# chaosbyte-sentinel
 
 The collectors that customers install in their own applications, plus the
 deliberately vulnerable fixture used to generate attack traffic against them.
