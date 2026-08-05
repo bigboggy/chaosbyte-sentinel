@@ -8,6 +8,7 @@ import {
   randomId,
   redactPath,
   redactQuery,
+  redactReferer,
   safeClientId,
   selectBrowserTransport,
   FIELD_CAPS,
@@ -277,7 +278,7 @@ function buildPageview(config: ScriptConfig, referer: string): TrafficEvent | nu
   if (Object.keys(merged).length > 0) event.query = merged
 
   const ref = clip(referer, FIELD_CAPS.referer)
-  if (ref) event.referer = redactPath(ref)
+  if (ref) event.referer = redactReferer(ref)
 
   return fitEvent(event)
 }

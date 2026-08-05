@@ -53,7 +53,14 @@ export default tseslint.config(
   {
     // Our own processes. Throwing is the correct way to fail here, and the demo
     // target's startup interlocks depend on being able to refuse outright.
-    files: ['tests/**/*.ts', 'apps/**/*.mjs', 'packages/*/*.mjs', '*.mjs', '*.ts'],
+    files: [
+      'tests/**/*.ts',
+      'apps/**/*.mjs',
+      'packages/*/*.mjs',
+      'tools/**/*.mjs',
+      '*.mjs',
+      '*.ts',
+    ],
     languageOptions: { globals: globals.node },
     rules: { 'no-restricted-syntax': 'off' },
   }

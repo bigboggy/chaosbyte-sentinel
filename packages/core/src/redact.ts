@@ -106,13 +106,64 @@ export function redactQuery(
     if (count >= FIELD_CAPS.queryKeys) break
     const key = clip(rawKey, FIELD_CAPS.queryKeyLen)
     if (!key) continue
+    // An empty value keeps its KEY, per the contract above. `clip` returns
+    // undefined for `''`, and skipping on that dropped the key too — so
+    // `?debug&admin&token=` arrived as `{}`. Valueless-parameter probing is a
+    // standard fuzzing shape and precisely what `param_fuzzing` counts.
     const value = clip(rawValue, FIELD_CAPS.queryValueLen)
-    if (value === undefined) continue
-    out[key] = REDACT_KEY.test(key) || isSecretValue(value) ? REDACTED : value
+    out[key] =
+      value === undefined ? '' : REDACT_KEY.test(key) || isSecretValue(value) ? REDACTED : value
     count++
   }
 
   return out
+}
+
+/**
+ * Redact a Referer.
+ *
+ * A Referer is a whole URL, and `redactPath` alone is the wrong tool for one:
+ * it splits on `/` and tests each segment against `SECRET_SEGMENT`, so a query
+ * string — which lives inside the last segment and contains `?`, `=` and `&`,
+ * none of them in that character class — can never match. All three collectors
+ * fed the raw header through `redactPath` and shipped
+ * `…/reset-password?token=SUPERSECRET123` verbatim.
+ *
+ * That is the highest-value secret the browser hands out unasked. A user lands
+ * on a password-reset or magic-link URL, the page loads any cross-origin
+ * sub-resource, and the default `strict-origin-when-cross-origin` policy sends
+ * the full URL to same-origin requests — which is what a first-party
+ * instrumented app is making.
+ *
+ * The origin and path shape are kept because that is the referer's entire
+ * detection value; only the parts that can hold a credential are rewritten.
+ */
+export function redactReferer(value: string): string {
+  // Fragments never reach a server, but a browser-tier referer is read from
+  // `document.referrer`/`location.href`, where they do exist.
+  const hash = value.indexOf('#')
+  const withoutHash = hash === -1 ? value : value.slice(0, hash)
+
+  const mark = withoutHash.indexOf('?')
+  if (mark === -1) return redactPath(withoutHash)
+
+  const head = redactPath(withoutHash.slice(0, mark))
+  const rawQuery = withoutHash.slice(mark + 1)
+  if (!rawQuery) return head
+
+  // Reuse the query redactor rather than a second policy: two lists of secret
+  // parameter names would drift, and the one that drifts is the one that leaks.
+  let redacted: Record<string, string>
+  try {
+    redacted = redactQuery(new URLSearchParams(rawQuery))
+  } catch {
+    // Unparseable query: it cannot be inspected, so it cannot be kept.
+    return head
+  }
+
+  const parts: string[] = []
+  for (const key in redacted) parts.push(`${key}=${redacted[key]}`)
+  return parts.length === 0 ? head : `${head}?${parts.join('&')}`
 }
 
 /** Header names only — never values. Sensitive names are dropped entirely. */

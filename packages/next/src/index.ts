@@ -9,6 +9,7 @@ import {
   randomId,
   redactPath,
   redactQuery,
+  redactReferer,
   safeClientId,
   safeHeaderNames,
   safeStringify,
@@ -238,7 +239,7 @@ const buildEvent = guard(
     }
 
     const referer = clip(request.headers.get('referer'), FIELD_CAPS.referer)
-    if (referer) event.referer = redactPath(referer)
+    if (referer) event.referer = redactReferer(referer)
     const contentType = clip(request.headers.get('content-type'), FIELD_CAPS.contentType)
     if (contentType) event.contentType = contentType
 

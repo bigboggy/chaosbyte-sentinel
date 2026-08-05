@@ -228,3 +228,98 @@ describe('queue', () => {
     expect(bodies).toHaveLength(1)
   })
 })
+
+/**
+ * Burst drainage.
+ *
+ * The queue holds `QUEUE_CAPACITY` = 10× `MAX_BATCH_EVENTS`, so "more buffered
+ * than one batch can carry" is the ordinary case under exactly the traffic this
+ * product exists to catch, not an exotic one. Before these tests `flush` sent a
+ * single batch and returned, and `push` armed the timer only on the branch
+ * BELOW the flush threshold — which made "buffer non-empty, no timer pending"
+ * an absorbing state. A 300-event scanner burst delivered 70 events and
+ * stranded 230 permanently.
+ */
+describe('a burst larger than one batch', () => {
+  it('drains completely rather than sending one batch and stopping', async () => {
+    const transport = recordingTransport([])
+    // `maxEvents` above the burst so nothing auto-flushes: this asserts the
+    // behaviour of ONE flush call, with no in-flight flush to race.
+    const queue = makeQueue(transport, 1_000_000)
+
+    for (let i = 0; i < 300; i++) queue.push(event('/p' + i))
+    expect(queue.size).toBe(300)
+
+    await queue.flush()
+
+    const delivered = transport.sent.reduce(
+      (total, body) => total + (JSON.parse(body).events as unknown[]).length,
+      0
+    )
+    expect(queue.size).toBe(0)
+    expect(delivered).toBe(300)
+    // 300 events at MAX_BATCH_EVENTS=50 is six round trips, not one.
+    expect(transport.sent.length).toBe(6)
+  })
+
+  it('leaves a timer armed for any residue, so nothing is stranded', async () => {
+    let armed = 0
+    const queue = new EventQueue({
+      endpoint: 'http://example.invalid/ingest',
+      siteKey: 'cbp_live_test',
+      tier: 'sdk',
+      collector: 'test',
+      transport: recordingTransport([]),
+      maxEvents: 20,
+      // Never actually fires: the assertion is that one was REQUESTED, which
+      // is the property whose absence stranded the residue.
+      schedule: () => {
+        armed++
+        return 0
+      },
+    })
+
+    for (let i = 0; i < 300; i++) queue.push(event('/p' + i))
+    expect(armed).toBeGreaterThan(0)
+  })
+
+  it('re-arms rather than spinning when the breaker holds mid-drain', async () => {
+    let armed = 0
+    const queue = new EventQueue({
+      endpoint: 'http://example.invalid/ingest',
+      siteKey: 'cbp_live_test',
+      tier: 'sdk',
+      collector: 'test',
+      // 429 with a Retry-After sets holdUntil, which must break the drain loop
+      // and leave the remainder scheduled instead of discarded.
+      transport: recordingTransport([decision(429, { 'retry-after': '30' })]),
+      maxEvents: 1_000_000,
+      schedule: () => {
+        armed++
+        return 0
+      },
+    })
+
+    for (let i = 0; i < 300; i++) queue.push(event('/p' + i))
+    await queue.flush()
+
+    expect(queue.size).toBeGreaterThan(0)
+    expect(queue.isStopped).toBe(false)
+    expect(armed).toBeGreaterThan(0)
+  })
+
+  it('still drops the whole buffer on a terminal 401, drain loop or not', async () => {
+    const queue = makeQueue(recordingTransport([decision(401)]), 1_000_000)
+    for (let i = 0; i < 300; i++) queue.push(event('/p' + i))
+    await queue.flush()
+
+    expect(queue.isStopped).toBe(true)
+    expect(queue.size).toBe(0)
+  })
+
+  it('never exceeds the ring capacity while filling', () => {
+    const queue = makeQueue(recordingTransport([]), 1_000_000)
+    for (let i = 0; i < QUEUE_CAPACITY * 2; i++) queue.push(event('/p' + i))
+    expect(queue.size).toBeLessThanOrEqual(QUEUE_CAPACITY)
+  })
+})

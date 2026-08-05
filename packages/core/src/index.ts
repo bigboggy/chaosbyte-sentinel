@@ -46,6 +46,7 @@ export {
   fitEvent,
   redactPath,
   redactQuery,
+  redactReferer,
   safeHeaderNames,
   NEVER_CAPTURE_HEADERS,
   REDACTED,

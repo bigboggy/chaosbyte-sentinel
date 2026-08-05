@@ -102,5 +102,27 @@ export function clientIp(
   }
 
   const index = chain.length - hops
-  return chain[index] ?? chain[0]!
+
+  /**
+   * A chain SHORTER than the configured topology means this request did not
+   * arrive the way the customer said requests arrive.
+   *
+   * The old fallback here was `?? chain[0]` — the leftmost entry, which the
+   * header of this file spends a paragraph explaining must never be trusted. It
+   * turned a misconfiguration, or a request that bypassed the front proxy, into
+   * exactly the impersonation this module exists to prevent: a customer behind
+   * Cloudflare plus their own proxy sets `trustedProxyHops: 2`, an attacker who
+   * has found the origin address hits the proxy directly with a one-entry
+   * `X-Forwarded-For`, and every per-actor counter is keyed on an address they
+   * chose.
+   *
+   * The socket address is the only thing left that nobody downstream can forge.
+   * Where there is no socket — Next middleware has none — this yields an empty
+   * string, the collector omits `ip`, and the API falls back to the connection
+   * address itself. Losing resolution is the correct failure; inventing it is
+   * not.
+   */
+  if (index < 0) return normalizeIp(remoteAddress)
+
+  return chain[index] ?? normalizeIp(remoteAddress)
 }

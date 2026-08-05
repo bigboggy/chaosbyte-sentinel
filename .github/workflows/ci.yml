@@ -1,0 +1,42 @@
+name: ci
+
+on:
+  push:
+    branches: ['**']
+  pull_request:
+  workflow_dispatch:
+
+concurrency:
+  group: ci-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  check:
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-node@v4
+        with:
+          node-version: '22'
+          cache: npm
+
+      - run: npm ci
+
+      # `npm run check` chains prettier, eslint, typecheck, build and tests.
+      #
+      # THIS IS THE POINT OF THE JOB. README.md says the never-throw guarantee,
+      # the 8 KB gzip budget and the guarded-entry-point rule are "enforced, not
+      # just documented" — and until this file existed the only thing enforcing
+      # them was a human remembering to type the command. The build step is not
+      # optional here either: two of the three enforcement points
+      # (hostile_globals, hostile_entrypoints) run the BUILT bundles, so a test
+      # run against a stale dist proves nothing about what ships.
+      - run: npm run check
+        env:
+          # `vendor:check` compares the built artifacts against the copies
+          # vendored into the sibling chaosbyte-api repo, which is not checked
+          # out here. It skips cleanly when the sibling is absent; this makes
+          # that explicit rather than accidental.
+          CB_VENDOR_OPTIONAL: '1'

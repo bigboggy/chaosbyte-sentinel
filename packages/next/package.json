@@ -1,9 +1,23 @@
 {
   "name": "@chaosbyte/next",
   "version": "0.1.0",
-  "private": true,
   "type": "module",
   "description": "ChaosByte Sentinel tier-2 collector for Next.js and Node",
+  "license": "UNLICENSED",
+  "homepage": "https://chaosbyte.io",
+  "repository": {
+    "type": "git",
+    "url": "git+https://github.com/bigboggy/chaosbyte-sentinel.git",
+    "directory": "packages/next"
+  },
+  "keywords": [
+    "chaosbyte",
+    "sentinel",
+    "nextjs",
+    "middleware",
+    "security",
+    "detection"
+  ],
   "main": "./dist/index.js",
   "types": "./dist/index.d.ts",
   "exports": {
@@ -19,12 +33,19 @@
     }
   },
   "files": [
-    "dist"
+    "dist",
+    "README.md"
   ],
+  "engines": {
+    "node": ">=20"
+  },
+  "publishConfig": {
+    "access": "public"
+  },
   "scripts": {
     "build": "tsup src/index.ts src/node.ts --format esm,cjs --dts --clean"
   },
-  "dependencies": {
+  "devDependencies": {
     "@chaosbyte/core": "0.1.0"
   },
   "peerDependencies": {

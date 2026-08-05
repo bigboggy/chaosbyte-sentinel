@@ -8,6 +8,7 @@ import {
   now,
   redactPath,
   redactQuery,
+  redactReferer,
   safeClientId,
   safeHeaderNames,
   serverTransport,
@@ -171,7 +172,7 @@ export function createNodeMiddleware(options: SentinelOptions) {
       }
 
       const referer = clip(headers.get('referer'), FIELD_CAPS.referer)
-      if (referer) event.referer = redactPath(referer)
+      if (referer) event.referer = redactReferer(referer)
 
       const query = redactQuery(url.searchParams)
       if (Object.keys(query).length > 0) event.query = query
@@ -215,7 +216,26 @@ export function createNodeMiddleware(options: SentinelOptions) {
     // Registered before `next()` so a handler that ends the response
     // synchronously is still observed.
     attempt('node.middleware', () => {
-      response.on('finish', () => capture(request, response, startedAt))
+      /**
+       * BOTH events, de-duplicated.
+       *
+       * `finish` fires only when the response was handed to the OS in full.
+       * When the client disconnects mid-response, or the socket resets, Node
+       * emits `close` and never `finish` — so listening for `finish` alone made
+       * every aborted request invisible. That is not a rare shape here: a probe
+       * run with `curl --max-time 1`, ffuf or nuclei with a short read timeout,
+       * or anything slow-loris shaped disconnects on purpose, and those are
+       * precisely the requests worth seeing. `close` fires after `finish` on a
+       * normal response, hence the latch.
+       */
+      let captured = false
+      const emit = () => {
+        if (captured) return
+        captured = true
+        capture(request, response, startedAt)
+      }
+      response.on('finish', emit)
+      response.on('close', emit)
     })
     next()
   }

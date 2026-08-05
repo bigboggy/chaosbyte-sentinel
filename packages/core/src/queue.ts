@@ -71,9 +71,19 @@ export class EventQueue {
 
       if (this.buffer.length >= (this.options.maxEvents ?? FLUSH_AT_EVENTS)) {
         void this.flush()
-      } else {
-        this.arm()
       }
+
+      // ALWAYS armed, including on the threshold path.
+      //
+      // This used to be the `else` of the branch above, which made
+      // "buffer is non-empty AND no timer is pending" an absorbing state: a
+      // push over the threshold calls `flush`, `flush` returns early when one
+      // is already in flight or the breaker is holding, and nothing ever
+      // rescheduled the residue. A 300-event burst — a scanner, i.e. exactly
+      // the traffic this exists to capture — delivered 70 events and stranded
+      // 230 forever. `arm` is idempotent, so the cost of doing it here is one
+      // comparison; the cost of not doing it was the tail of every burst.
+      this.arm()
     })
   }
 
@@ -111,6 +121,14 @@ export class EventQueue {
    * Reentrancy-guarded: a timer firing during an in-flight flush must not
    * send the same events twice, which would be the one way this at-most-once
    * queue could duplicate.
+   *
+   * DRAINS, rather than sending one batch and returning. A single
+   * `MAX_BATCH_EVENTS` slice left the rest of a burst behind with nothing
+   * scheduled to collect it, and the buffer holds `QUEUE_CAPACITY` = 10× a
+   * batch, so the overflow case is ordinary rather than exotic. The loop
+   * terminates because every iteration splices at least one event out, and it
+   * yields to the breaker and to `stop` on every pass so a failing endpoint
+   * still gets exactly one attempt before the hold takes effect.
    */
   flush = guardAsync(
     'queue.flush',
@@ -121,10 +139,16 @@ export class EventQueue {
 
       this.flushing = true
       try {
-        const batch = this.buffer.splice(0, MAX_BATCH_EVENTS)
-        await this.send(batch, true)
+        while (this.buffer.length > 0 && !this.stopped && now() >= this.holdUntil) {
+          const batch = this.buffer.splice(0, MAX_BATCH_EVENTS)
+          await this.send(batch, true)
+        }
       } finally {
         this.flushing = false
+        // Whatever the loop could not take — events pushed while it ran, or a
+        // residue left by the breaker — must have a timer behind it. Without
+        // this, a hold that begins mid-drain strands the remainder.
+        if (this.buffer.length > 0) this.arm()
       }
     },
     undefined
