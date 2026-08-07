@@ -580,8 +580,26 @@ export const reportStatus = guard(
   ): void => {
     if (!Number.isInteger(status) || status < 100 || status > 599) return
 
-    const resolved =
-      clip(path, FIELD_CAPS.path) ?? clip(headers.get(PATH_HEADER), FIELD_CAPS.path) ?? '/'
+    /**
+     * NO `?? '/'` FALLBACK. Silence beats a fabricated path.
+     *
+     * The recipe passes an empty path and expects `x-cb-path`, which only
+     * exists when the middleware ran on this request AND `correlate` is on. It
+     * did not run on any path in `ignore` — `/favicon.ico` is in the default
+     * list — so a customer with no favicon reported "GET / → 404" for every
+     * visitor whose browser asked for one. Keyed, additionally, on the ingest
+     * connection address, because a status with no rid has no identity of its
+     * own: one phantom actor accumulating a 404 per visit, which is `/`'s own
+     * `not_found_burst` waiting to fire. Observed on the live test target,
+     * once, from exactly this path.
+     *
+     * The same fallback also fired for anyone who wired `reportStatus` up
+     * without turning `correlate` on: EVERY status became a 404 on the home
+     * page. Reporting nothing is the honest answer to "which URL was this?"
+     * when nothing knows.
+     */
+    const resolved = clip(path, FIELD_CAPS.path) ?? clip(headers.get(PATH_HEADER), FIELD_CAPS.path)
+    if (!resolved) return
 
     const event: TrafficEvent = {
       ts: now(),

@@ -112,6 +112,11 @@ verbatim. Calling `headers()` opts the route into dynamic rendering — a real
 cost, which is why this is opt-in rather than something the middleware does on
 your behalf.
 
+If neither is available — you passed `''` and `correlate` is off, or the path
+is one the middleware `ignore`s — the call reports **nothing**. It will not
+invent a path, because the only one it could invent is `/`, and a stream of
+fabricated home-page 404s is worse than a missing event.
+
 **Wire header order.** In Next >= 15 the middleware parameter is a Fetch
 `Request` in both the edge and Node runtimes, and the Fetch specification
 mandates _sorted_ iteration of `Headers`. Real wire order is unreachable from

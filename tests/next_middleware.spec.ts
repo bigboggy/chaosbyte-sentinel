@@ -289,6 +289,21 @@ describe('reportStatus — the half the middleware cannot see', () => {
     expect(sent[0]!.events[0]!.path).toBe('/.git/HEAD')
   })
 
+  it('reports NOTHING when neither the caller nor a header knows the path', async () => {
+    /**
+     * This used to fall back to `/`.
+     *
+     * `x-cb-path` only exists where the middleware ran with `correlate` on, and
+     * it does not run on anything in `ignore` — `/favicon.ico` is in the
+     * default list. So a catch-all handler reporting a 404 for a missing
+     * favicon reported it against the HOME PAGE, on a phantom actor keyed to
+     * the ingest connection, once per visitor. Caught on a live deployment.
+     */
+    reportStatus(statusHeaders(), '', 404, OPTIONS)
+    await tick()
+    expect(sent).toHaveLength(0)
+  })
+
   it('reports a (request, status) pair exactly once, however often it is called', async () => {
     /**
      * The render layer does not promise to run once. On Next 15.5 a real 404
