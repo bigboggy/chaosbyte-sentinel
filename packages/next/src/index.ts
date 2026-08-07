@@ -298,6 +298,35 @@ const buildEvent = guard(
 let stopped = false
 let holdUntil = 0
 
+/**
+ * (rid, status) pairs already reported by this isolate.
+ *
+ * The render layer is not a place where "runs once per request" holds. On
+ * Next 15.5, `app/not-found.tsx` executes TWICE for a real 404 — and, if it
+ * reads `headers()`, once more on every SUCCESSFUL page render, because reading
+ * a dynamic API makes the whole not-found boundary dynamic and Next then
+ * renders it as part of the page tree. The second of those is not something a
+ * collector can detect and the README no longer recommends the recipe that
+ * causes it; the first is, and this is it.
+ *
+ * A plain insertion-ordered Map with a hard cap. The window that matters is one
+ * request, so anything older than a few hundred requests ago is dead weight.
+ */
+const reported = new Map<string, true>()
+const MAX_REPORTED = 512
+
+function alreadyReported(rid: string, status: number): boolean {
+  const k = `${rid}:${status}`
+  if (reported.has(k)) return true
+  reported.set(k, true)
+  if (reported.size > MAX_REPORTED) {
+    // Oldest first — Map preserves insertion order.
+    const oldest = reported.keys().next()
+    if (!oldest.done) reported.delete(oldest.value)
+  }
+  return false
+}
+
 /** Serialise and POST one batch. Never throws; failures are simply lost. */
 async function deliver(events: TrafficEvent[], options: SentinelOptions): Promise<void> {
   if (events.length === 0) return
@@ -480,8 +509,12 @@ const correlated = guard(
  *
  * To make it fire, the status has to come from a layer that knows it:
  *
- *   - `app/not-found.tsx`      → `reportStatus(h, '', 404, opts)`   (404s)
- *   - a route-handler wrapper  → `reportStatus(…, res.status, …)`   (401/403)
+ *   - a route handler          → `reportStatus(h, '', res.status, opts)`
+ *   - `app/[...unmatched]/route.ts` for 404s. NOT `app/not-found.tsx`: reading
+ *     `headers()` there makes the not-found boundary dynamic, and Next then
+ *     renders it once for EVERY successful page and twice for a real 404. See
+ *     the README section, and `alreadyReported` for the half of that a
+ *     collector can actually defend against
  *   - `unauthorized()` / `forbidden()` and their file conventions, if the
  *     customer has `experimental.authInterrupts` on — still experimental
  *     upstream, so treat it as opportunistic rather than as the plan
@@ -514,25 +547,28 @@ export function createMiddleware(options: SentinelOptions) {
  * the foot-gun structurally rather than documenting it; the `guard` wrapper
  * removes the other half.
  *
- * ```tsx
- * // app/not-found.tsx
+ * ```ts
+ * // app/admin/route.ts
  * import { headers } from 'next/headers'
  * import { after } from 'next/server'
  * import { reportStatus } from '@chaosbyte/next'
  *
- * export default async function NotFound() {
+ * export async function GET() {
  *   const h = await headers()
- *   after(() => reportStatus(h, '', 404, sentinel))
- *   return <YourExisting404 />
+ *   after(() => reportStatus(h, '', 403, sentinel))
+ *   return new Response('Forbidden', { status: 403 })
  * }
  * ```
  *
  * Pass `''` for `path` to take it from the `x-cb-path` header the middleware
- * injects — `not-found.tsx` has no other way to learn which URL was requested.
+ * injects, which is the only thing that knows the URL after a rewrite.
  *
- * Calling `headers()` opts the page into dynamic rendering. That is a real cost
- * and it is the customer's to accept, which is why this is a separate opt-in
- * export rather than something the middleware does on their behalf.
+ * Calling `headers()` opts the route into dynamic rendering. That is a real
+ * cost and it is the customer's to accept, which is why this is a separate
+ * opt-in export rather than something the middleware does on their behalf.
+ *
+ * IDEMPOTENT PER (rid, status). The render layer does not promise to run once;
+ * see `alreadyReported`.
  */
 export const reportStatus = guard(
   'next.reportStatus',
@@ -560,7 +596,16 @@ export const reportStatus = guard(
     // The whole point of a status event. Without it the API sees an unattached
     // 403 and the pivot state machine has nothing to arm on.
     const rid = clip(headers.get(RID_HEADER), FIELD_CAPS.rid)
-    if (rid) event.rid = rid
+    if (rid) {
+      // ONE REPORT PER (request, status), because the render layer does not
+      // promise to run once. Measured on Next 15.5: a real 404 executes
+      // `not-found.tsx` TWICE, so a customer following the old recipe
+      // double-counted every enumeration probe — straight into
+      // `not_found_burst`, which is a rate. See the README for why that recipe
+      // is gone; this is the belt for anyone still wearing it.
+      if (alreadyReported(rid, status)) return
+      event.rid = rid
+    }
 
     const fitted = fitEvent(event)
     if (!fitted) return
@@ -574,7 +619,7 @@ export const reportStatus = guard(
 )
 
 /**
- * Report a 404 from `app/not-found.tsx`.
+ * Report a 404.
  *
  * @deprecated Use `reportStatus(headers, path, 404, options)`. Kept because the
  * old signature returned a promise and existing call sites may `await` it —

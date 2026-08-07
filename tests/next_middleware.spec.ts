@@ -289,6 +289,45 @@ describe('reportStatus — the half the middleware cannot see', () => {
     expect(sent[0]!.events[0]!.path).toBe('/.git/HEAD')
   })
 
+  it('reports a (request, status) pair exactly once, however often it is called', async () => {
+    /**
+     * The render layer does not promise to run once. On Next 15.5 a real 404
+     * executes `app/not-found.tsx` TWICE, so the recipe this package used to
+     * document double-counted every enumeration probe — straight into
+     * `not_found_burst` and `path_entropy`, both of which are rates.
+     */
+    const h = statusHeaders({ [RID_HEADER]: 'dedupe-rid-0001', [PATH_HEADER]: '/.env' })
+    reportStatus(h, '', 404, OPTIONS)
+    reportStatus(h, '', 404, OPTIONS)
+    reportStatus(h, '', 404, OPTIONS)
+    await tick()
+
+    const events = sent.flatMap((batch) => batch.events)
+    expect(events).toHaveLength(1)
+    expect(events[0]!.status).toBe(404)
+  })
+
+  it('still reports a DIFFERENT status for the same request', async () => {
+    // One request can legitimately produce more than one status — a redirect
+    // followed by the refusal it lands on. Only an exact repeat is a duplicate.
+    const h = statusHeaders({ [RID_HEADER]: 'dedupe-rid-0002' })
+    reportStatus(h, '/dashboard', 302, OPTIONS)
+    reportStatus(h, '/login', 401, OPTIONS)
+    await tick()
+
+    const statuses = sent.flatMap((batch) => batch.events).map((event) => event.status)
+    expect(statuses).toEqual([302, 401])
+  })
+
+  it('does not deduplicate when there is no rid to deduplicate on', async () => {
+    // Without `correlate` there is nothing identifying the request, and two
+    // identical statuses are two different visitors far more often than not.
+    reportStatus(statusHeaders(), '/missing', 404, OPTIONS)
+    reportStatus(statusHeaders(), '/missing', 404, OPTIONS)
+    await tick()
+    expect(sent.flatMap((batch) => batch.events)).toHaveLength(2)
+  })
+
   it('refuses a status outside the HTTP range instead of emitting nonsense', async () => {
     reportStatus(statusHeaders(), '/x', 0, OPTIONS)
     reportStatus(statusHeaders(), '/x', 9999, OPTIONS)

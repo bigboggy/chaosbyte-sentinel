@@ -88,24 +88,29 @@ export const middleware = createMiddleware(OPTIONS)
 export const config = { matcher: '/:path*' }
 ```
 
-```tsx
-// app/not-found.tsx
-import { headers } from 'next/headers'
-import { reportStatus } from '@chaosbyte/next'
-import { OPTIONS } from '../middleware'
+Then call `reportStatus` from **route handlers**, which run once, know their own
+status, and can read the correlation header the middleware injected:
 
-export default async function NotFound() {
-  reportStatus(await headers(), '', 404, OPTIONS)
-  return <h1>Not found</h1>
+```ts
+// app/admin/route.ts
+import { headers } from 'next/headers'
+import { after } from 'next/server'
+import { reportStatus } from '@chaosbyte/next'
+import { OPTIONS } from '../../middleware'
+
+export async function GET() {
+  const h = await headers()
+  after(() => reportStatus(h, '', 403, OPTIONS))
+  return new Response('Forbidden', { status: 403 })
 }
 ```
 
-`reportStatus(headers, path, status, options)` takes the path **empty** here on
-purpose. `not-found.tsx` does not know which URL produced it, and an empty path
-is what makes the call fall back to the correlation header `correlate` injected;
-pass any non-empty string and that string is used verbatim. Calling `headers()`
-opts the page into dynamic rendering — a real cost, which is why this is opt-in
-rather than something the middleware does on your behalf.
+`reportStatus(headers, path, status, options)` takes the path **empty** on
+purpose: an empty path is what makes the call fall back to the `x-cb-path`
+header `correlate` injected. Pass any non-empty string and that string is used
+verbatim. Calling `headers()` opts the route into dynamic rendering — a real
+cost, which is why this is opt-in rather than something the middleware does on
+your behalf.
 
 **Wire header order.** In Next >= 15 the middleware parameter is a Fetch
 `Request` in both the edge and Node runtimes, and the Fetch specification
@@ -124,6 +129,63 @@ below, which reads wire order directly and needs no help.
 The `x-cb-` prefix is deliberate — the API strips every `x-cb-*` name before
 hashing, so the escape hatch cannot pollute the fingerprint it exists to
 restore.
+
+### 404s: use a catch-all route, NOT `app/not-found.tsx`
+
+This is the recipe this README used to give, and it was wrong. Do not do it:
+
+```tsx
+// app/not-found.tsx — DOES NOT WORK. Reports a 404 on every page view.
+export default async function NotFound() {
+  reportStatus(await headers(), '', 404, OPTIONS)
+  …
+}
+```
+
+Reading `headers()` makes the not-found boundary dynamic, and Next then renders
+it as part of the tree for **every page**, not only for a 404. Measured on
+Next 15.5.23 by instrumenting the component: fourteen requests across a real
+app produced one not-found render per successful page — `/`, `/about`,
+`/pricing`, `/login`, every one of them — and **two** renders for each
+genuine 404. Following the old recipe therefore reported a 404 for every ordinary page
+view and double-counted the real ones, which is precisely the input
+`not_found_burst` and `path_entropy` are computed from. Nothing in the render
+distinguishes the two cases: the headers are byte-identical.
+
+Use a root catch-all route handler instead. Static segments win over a
+catch-all, so it only ever sees paths that match nothing:
+
+```ts
+// app/[...unmatched]/route.ts
+import { headers } from 'next/headers'
+import { after } from 'next/server'
+import { reportStatus } from '@chaosbyte/next'
+import { OPTIONS } from '../../middleware'
+
+async function handle() {
+  const h = await headers()
+  after(() => reportStatus(h, '', 404, OPTIONS))
+  return new Response('Not found', {
+    status: 404,
+    headers: { 'content-type': 'text/html; charset=utf-8' },
+  })
+}
+
+export { handle as GET, handle as POST, handle as PUT, handle as DELETE, handle as PATCH }
+```
+
+Exactly one report per unmatched path, none for a page that resolved. Leave
+`app/not-found.tsx` as an ordinary static component — with no dynamic API in it
+Next serves it prerendered and never executes it at request time.
+
+What this does not cover: a 404 raised by `notFound()` from **inside** a route
+that did match, such as `/blog/[slug]` for a slug you do not have. Those never
+reach the catch-all. They are also the low-signal case — enumeration lands on
+paths that match nothing — so the trade is a good one, but it is a gap and not
+an oversight.
+
+If any of this is unwelcome, the Node export below has none of it: it observes
+the real response status for every request with no per-route wiring at all.
 
 ## Express, Fastify, or any Node server
 
