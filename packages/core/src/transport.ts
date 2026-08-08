@@ -63,7 +63,7 @@ export function beaconTransport(): Transport | null {
  * so the collector can learn about a bad credential instead of discovering it
  * never.
  */
-export function fetchKeepaliveTransport(): Transport | null {
+export function fetchKeepaliveTransport(timeoutMs = 10_000): Transport | null {
   if (typeof fetch !== 'function') return null
   return {
     name: 'fetch-keepalive',
@@ -77,10 +77,42 @@ export function fetchKeepaliveTransport(): Transport | null {
         keepalive: true,
         credentials: 'omit',
         mode: 'cors',
+        /**
+         * A DEADLINE, like `serverTransport` has always had.
+         *
+         * Without one, an ingest endpoint that accepts the connection and never
+         * answers leaves this promise pending forever. `EventQueue.flush` sets
+         * `flushing = true` and clears it in a `finally` that is never reached,
+         * so one hung request latched the queue shut for the whole page: every
+         * later flush returned immediately, the ring filled and began evicting,
+         * and the collector went silent with no error anywhere. A browser is
+         * exactly where this happens — a captive portal or a filtering proxy
+         * black-holes the request rather than refusing it.
+         */
+        signal: abortAfter(timeoutMs),
       })
       return { sent: true, decision: decideFromResponse(response.status, response.headers) }
     },
   }
+}
+
+/**
+ * `AbortSignal.timeout` where it exists, a manual controller where it does not.
+ *
+ * Safari only shipped the static in 16.4, and this runs in whatever browser the
+ * customer's visitor brought. Returning `undefined` on the old path would
+ * silently restore the unbounded behaviour, so the fallback is real.
+ */
+function abortAfter(ms: number): AbortSignal | undefined {
+  if (typeof AbortSignal === 'undefined') return undefined
+  if (typeof AbortSignal.timeout === 'function') return AbortSignal.timeout(ms)
+  if (typeof AbortController !== 'function') return undefined
+  const controller = new AbortController()
+  const handle: unknown = setTimeout(() => controller.abort(), ms)
+  if (typeof handle === 'object' && handle && 'unref' in handle) {
+    ;(handle as { unref(): void }).unref()
+  }
+  return controller.signal
 }
 
 /**

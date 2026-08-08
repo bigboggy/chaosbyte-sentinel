@@ -25,6 +25,16 @@ import { exceedsTransport, type Transport } from './transport.js'
  * nothing, so splitting and sending the halves once cannot duplicate anything.
  */
 
+/**
+ * How long the reentrancy latch may stay held before a new flush may proceed.
+ *
+ * Longer than any transport deadline in this package, so it never fires in
+ * normal operation and never turns the reentrancy guard into a source of
+ * duplicates. It exists for the case the guard cannot survive: a transport that
+ * never settles at all.
+ */
+const FLUSH_LATCH_MAX_MS = 30_000
+
 export interface QueueOptions {
   endpoint: string
   siteKey: string
@@ -43,6 +53,17 @@ export class EventQueue {
   private seq = 0
   private timer: unknown = null
   private flushing = false
+  /**
+   * When the in-flight flush started, so the latch cannot hold forever.
+   *
+   * `flushing` is cleared in a `finally`, which is sound as long as the
+   * transport always settles. Every transport in this package now has a
+   * deadline, but the queue takes one by injection and a customer or a future
+   * shape can supply anything. A latch that only a settled promise can release
+   * is a single point of failure for the whole collector, so it releases on
+   * time as well.
+   */
+  private flushStartedAt = 0
 
   /** Set while the circuit is open; nothing is sent until this passes. */
   private holdUntil = 0
@@ -133,11 +154,13 @@ export class EventQueue {
   flush = guardAsync(
     'queue.flush',
     async (): Promise<void> => {
-      if (this.stopped || this.flushing) return
+      if (this.stopped) return
+      if (this.flushing && now() - this.flushStartedAt < FLUSH_LATCH_MAX_MS) return
       if (this.buffer.length === 0) return
       if (now() < this.holdUntil) return
 
       this.flushing = true
+      this.flushStartedAt = now()
       try {
         while (this.buffer.length > 0 && !this.stopped && now() >= this.holdUntil) {
           const batch = this.buffer.splice(0, MAX_BATCH_EVENTS)

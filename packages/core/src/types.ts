@@ -186,12 +186,37 @@ export interface ResponseDecision {
  * Map a response to an action. Pure, so the whole table is unit-testable
  * without a network — see `tests/response_table.spec.ts`.
  */
+/**
+ * Ceiling on any server-instructed silence.
+ *
+ * `Retry-After` is a number chosen by whatever answered the request, and both
+ * collector shapes convert it straight into `holdUntil` with no upper bound.
+ * `Retry-After: 999999999999` therefore silenced a collector for 31,688 years,
+ * and nothing but a process restart would clear it. Six hours is longer than
+ * any real outage this system should ride out silently and short enough that a
+ * mistake — or an attacker who has found a way to answer one ingest response,
+ * or a misconfigured proxy in front of the customer's egress — costs at most
+ * one working session of telemetry rather than the lifetime of the deployment.
+ */
+export const MAX_HOLD_MS = 6 * 3600_000
+
 export function decideFromResponse(
   status: number,
   headers: { get(name: string): string | null }
 ): ResponseDecision {
-  const retryAfter = Number(headers.get('retry-after') ?? '0')
-  const retryAfterMs = Number.isFinite(retryAfter) && retryAfter > 0 ? retryAfter * 1000 : 0
+  /**
+   * Decimal seconds only, then clamped.
+   *
+   * `Number()` accepts `0x10`, `1e5`, `.5` and leading/trailing whitespace,
+   * none of which is a `delta-seconds` per RFC 9110. Honouring them means the
+   * hold length is decided by JavaScript's coercion rules rather than by the
+   * protocol. An HTTP-date is also legal in the header and is deliberately not
+   * parsed: it yields NaN here and falls through to the documented per-status
+   * default, which is the conservative answer.
+   */
+  const raw = headers.get('retry-after') ?? ''
+  const seconds = /^\d{1,10}$/.test(raw.trim()) ? Number(raw.trim()) : 0
+  const retryAfterMs = seconds > 0 ? Math.min(seconds * 1000, MAX_HOLD_MS) : 0
 
   if (status >= 200 && status < 300) return { action: 'ok', retryAfterMs: 0 }
 
@@ -214,7 +239,11 @@ export function decideFromResponse(
       return { action: 'split', retryAfterMs: 0 }
     case 429:
       return headers.get('x-cb-retry-scope') === 'day'
-        ? { action: 'hold_day', retryAfterMs: msUntilNextUtcDay() }
+        ? // Clamped like every other hold. A daily quota can legitimately be
+          // most of a day away, but a collector that has stopped talking for
+          // longer than `MAX_HOLD_MS` is indistinguishable from a broken one,
+          // and re-probing after six hours costs a single 429.
+          { action: 'hold_day', retryAfterMs: Math.min(msUntilNextUtcDay(), MAX_HOLD_MS) }
         : { action: 'hold', retryAfterMs: retryAfterMs || 30_000 }
     case 503:
       return { action: 'backoff', retryAfterMs: retryAfterMs || 300_000 }

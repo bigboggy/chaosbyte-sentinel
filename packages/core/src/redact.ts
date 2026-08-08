@@ -35,10 +35,53 @@ const REDACT_VALUE: RegExp[] = [
   /\bAKIA[0-9A-Z]{16}\b/,
   /\bgh[pousr]_[A-Za-z0-9]{20,}\b/,
   /[A-Za-z0-9._%+-]+@[A-Za-z0-9.-]+\.[A-Za-z]{2,}/,
+  /\b\d{3}-\d{2}-\d{4}\b/,
 ]
 
-/** Path segments that are a credential rather than a resource id. */
-const SECRET_SEGMENT = /^(ey[A-Za-z0-9_-]{10,}\.|[A-Za-z0-9_-]{40,}$)/
+/**
+ * Digit runs that could be a payment card, checked with Luhn before redacting.
+ *
+ * A bare "13 to 19 digits" rule would blank order numbers, timestamps in
+ * milliseconds and database ids, all of which are ordinary path and parameter
+ * content and all of which the detection engine reads. Luhn costs a few
+ * microseconds and takes the false-positive rate on those to roughly one in
+ * ten, so the rule can be applied everywhere rather than only where a
+ * `card`-shaped parameter name already gave the game away.
+ */
+const DIGIT_RUN = /\b(?:\d[ -]?){12,18}\d\b/g
+
+function looksLikeCard(value: string): boolean {
+  DIGIT_RUN.lastIndex = 0
+  for (let match = DIGIT_RUN.exec(value); match !== null; match = DIGIT_RUN.exec(value)) {
+    const digits = match[0].replace(/[ -]/g, '')
+    if (digits.length < 13 || digits.length > 19) continue
+    let sum = 0
+    let double = false
+    for (let i = digits.length - 1; i >= 0; i--) {
+      let digit = digits.charCodeAt(i) - 48
+      if (double) {
+        digit *= 2
+        if (digit > 9) digit -= 9
+      }
+      sum += digit
+      double = !double
+    }
+    if (sum % 10 === 0) return true
+  }
+  return false
+}
+
+/**
+ * Path segments that are a credential rather than a resource id.
+ *
+ * The 40-character arm stays where it is deliberately. Lowering it is the
+ * obvious way to catch a 32-hex reset token and it is the wrong one: ordinary
+ * article slugs reach the mid-thirties, and blanking those would take the path
+ * shape out of `path_entropy` and out of the evidence a customer reads. The
+ * hex arm is separate and anchored instead — `crypto.randomBytes(16).toString('hex')`
+ * is the common reset-token shape and no slug is 32 unbroken hex characters.
+ */
+const SECRET_SEGMENT = /^(ey[A-Za-z0-9_-]{10,}\.|[A-Za-z0-9_-]{40,}$|[a-f0-9]{32,}$)/i
 
 export const REDACTED = '[redacted]'
 
@@ -65,7 +108,32 @@ function isSecretValue(value: string): boolean {
   for (const pattern of REDACT_VALUE) {
     if (pattern.test(value)) return true
   }
-  return false
+  return looksLikeCard(value)
+}
+
+/**
+ * A value that carries a URL of its own.
+ *
+ * `?next=`, `?returnUrl=`, `?continue=` and OAuth's `?redirect_uri=` are the
+ * standard shapes on every login and SSO page, and what they carry back is
+ * routinely a one-time token or an authorization code. Neither list above can
+ * see it: the outer NAME is innocent and the outer VALUE, taken whole, matches
+ * no secret shape — so `?next=/reset-password?token=SUPERSECRET123` was stored
+ * verbatim, which is the exact string `redactReferer` exists to prevent one
+ * level up.
+ *
+ * Truncated at the separator rather than parsed and recursively redacted. The
+ * nested query is not necessarily URL-shaped, may be encoded more than once,
+ * and every additional decode is another chance to be wrong in the direction
+ * that keeps the secret. What survives — `/reset-password?[redacted]` — still
+ * says a reset flow was involved, which is all any scorer reads from it.
+ */
+const NESTED_QUERY = /(\?|%3f)/i
+
+function truncateNestedQuery(value: string): string | null {
+  const match = NESTED_QUERY.exec(value)
+  if (!match) return null
+  return `${value.slice(0, match.index)}?${REDACTED}`
 }
 
 /**
@@ -81,7 +149,14 @@ export function redactPath(path: string): string {
   const parts = path.split('/')
   for (let i = 0; i < parts.length; i++) {
     const segment = parts[i]
-    if (segment && SECRET_SEGMENT.test(segment)) parts[i] = REDACTED
+    if (!segment) continue
+    // The VALUE shapes apply here too. They were applied to query values only,
+    // so a credential was protected in `?key=` and stored in the clear one
+    // character away in `/keys/<same value>` — `/u/john.doe@example.com`,
+    // `/callback/AKIAIOSFODNN7EXAMPLE` and `/api/v1/keys/sk_live_…` all
+    // survived, and paths are the one field that reaches the LLM prompt, the
+    // dashboard and the evidence samples.
+    if (SECRET_SEGMENT.test(segment) || isSecretValue(segment)) parts[i] = REDACTED
   }
   return parts.join('/')
 }
@@ -96,7 +171,18 @@ export function redactPath(path: string): string {
 export function redactQuery(
   input: Record<string, string> | URLSearchParams
 ): Record<string, string> {
-  const out: Record<string, string> = {}
+  /**
+   * A Map, not an object literal, and then `fromEntries`.
+   *
+   * `out['__proto__'] = value` on a `{}` goes through the inherited setter,
+   * which ignores a string operand: no own property is created and the
+   * parameter silently vanished — while `count` still counted it. Probing for
+   * prototype pollution is a fuzzing shape worth seeing, and losing the one
+   * parameter name that proves it happened is the opposite of what this
+   * function is for. `Object.fromEntries` defines rather than sets, so the key
+   * survives as ordinary data and still cannot reach a prototype.
+   */
+  const out = new Map<string, string>()
   let count = 0
 
   const entries: Iterable<[string, string]> =
@@ -104,19 +190,41 @@ export function redactQuery(
 
   for (const [rawKey, rawValue] of entries) {
     if (count >= FIELD_CAPS.queryKeys) break
-    const key = clip(rawKey, FIELD_CAPS.queryKeyLen)
+    /**
+     * MATCHED ON THE RAW NAME, stored clipped.
+     *
+     * Testing the clipped name meant the 48-character cap doubled as a
+     * redaction bypass: `registration[user_attributes][credentials_attributes][password]`
+     * loses `password` to the clip and the plaintext was stored. Nested
+     * parameter names of that length are the default wire format for Rails
+     * `accepts_nested_attributes_for` and Django formsets, so this was reachable
+     * from an ordinary sign-up form, not from a crafted request.
+     */
+    const rawName = typeof rawKey === 'string' ? rawKey : ''
+    const key = clip(rawName, FIELD_CAPS.queryKeyLen)
     if (!key) continue
+
     // An empty value keeps its KEY, per the contract above. `clip` returns
     // undefined for `''`, and skipping on that dropped the key too — so
     // `?debug&admin&token=` arrived as `{}`. Valueless-parameter probing is a
     // standard fuzzing shape and precisely what `param_fuzzing` counts.
+    const rawText = typeof rawValue === 'string' ? rawValue : ''
     const value = clip(rawValue, FIELD_CAPS.queryValueLen)
-    out[key] =
-      value === undefined ? '' : REDACT_KEY.test(key) || isSecretValue(value) ? REDACTED : value
+
+    if (value === undefined) {
+      out.set(key, '')
+    } else if (REDACT_KEY.test(rawName) || isSecretValue(rawText)) {
+      // Tested against the RAW value as well: a secret past the 96-character
+      // clip is not stored, but one that straddles it would otherwise be
+      // judged on a truncated string.
+      out.set(key, REDACTED)
+    } else {
+      out.set(key, truncateNestedQuery(value) ?? value)
+    }
     count++
   }
 
-  return out
+  return Object.fromEntries(out)
 }
 
 /**
