@@ -394,3 +394,17 @@ describe('the path rule cannot be used to hide from the detector', () => {
     expect(redactPath(path)).toContain(REDACTED)
   })
 })
+
+/** An encoded directory name is still that directory name. */
+describe('the parent rule is not defeated by encoding the parent', () => {
+  it.each(['/pw/hunter2', '/%2570w/hunter2', '/%70w/hunter2', '/%74oken/abc123'])(
+    'hides the child of %s',
+    (path) => {
+      expect(redactPath(path)).toContain(REDACTED)
+    }
+  )
+
+  it.each(['/auth/login', '/verify/email', '/keys/backup.sql'])('still keeps %s', (path) => {
+    expect(redactPath(path)).toBe(path)
+  })
+})

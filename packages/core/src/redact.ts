@@ -226,6 +226,23 @@ const SECRET_PARENT =
  * evidence; `/pw/hunter2` and `/token/abc123` are not. The discriminator is
  * whether the child looks like a word: lowercase letters only and short.
  */
+/** Up to two decode rounds, for NAME COMPARISON only. Never stored. */
+function decodeSegmentName(segment: string | undefined): string | undefined {
+  if (!segment || !segment.includes('%')) return segment
+  let current = segment
+  for (let round = 0; round < 2; round++) {
+    let next: string
+    try {
+      next = decodeURIComponent(current)
+    } catch {
+      break
+    }
+    if (next === current) break
+    current = next
+  }
+  return current
+}
+
 function looksLikeRouteName(segment: string): boolean {
   if (segment.length < 16 && /^[a-z][a-z-]*$/.test(segment)) return true
   /**
@@ -342,7 +359,13 @@ export function redactPath(path: string): string {
 
     // Named by its parent: `/pw/hunter2` is a credential, `/auth/login` is a
     // route. See SECRET_PARENT.
-    const parent = i > 0 ? parts[i - 1] : undefined
+    /**
+     * The parent is tested DECODED. `/%2570w/hunter2` is `/pw/hunter2`, and
+     * matching the literal spelling let an encoded directory name carry the
+     * child past the rule. Decoding only for the TEST keeps the stored path as
+     * it arrived, which is the same split the server-side classifier makes.
+     */
+    const parent = i > 0 ? decodeSegmentName(parts[i - 1]) : undefined
     if (parent && SECRET_PARENT.test(parent) && !looksLikeRouteName(segment)) {
       parts[i] = REDACTED
       continue
