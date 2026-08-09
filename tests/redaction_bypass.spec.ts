@@ -356,3 +356,41 @@ describe('credential-shaped path segments', () => {
     expect(redactPath(path)).toBe(path)
   })
 })
+
+/**
+ * REDACTION MUST NOT BECOME AN EVASION.
+ *
+ * The path rule above was measured suppressing the very evidence the product
+ * reports: `/keys/backup.sql` became `/keys/[redacted]`, the sensitive-path
+ * table missed it, and a 16-request sweep under `/keys/` fell from
+ * 60/critical/FIRED to 0/info/silent. A matrix suffix did the same to any word:
+ * `;a1b2c3` glued on made the segment look opaque and a 40-word sweep lost
+ * `path_entropy`, 56.6 -> 30. Both were a free hiding place.
+ */
+describe('the path rule cannot be used to hide from the detector', () => {
+  it.each([
+    ['a filename under a credential-named parent', '/keys/backup.sql'],
+    ['a dotfile under one', '/token/.env'],
+    ['a php file under one', '/secret/config.php'],
+  ])('keeps %s', (_name, path) => {
+    expect(redactPath(path)).toBe(path)
+  })
+
+  it.each([
+    ['/.env;jsessionid=abc', '/.env'],
+    ['/admin;foo=bar', '/admin'],
+    ['/wordlist;a1b2c3', '/wordlist'],
+  ])('drops the matrix suffix of %s', (path, expected) => {
+    expect(redactPath(path)).toBe(expected)
+  })
+
+  /** And none of that may weaken the redaction it sits next to. */
+  it.each([
+    ['/pw/hunter2'],
+    ['/token/abc123'],
+    ['/reset/a1b2c3d4e5f6g7h8'],
+    ['/keys/AKIAIOSFODNN7EXAMPLE'],
+  ])('still hides %s', (path) => {
+    expect(redactPath(path)).toContain(REDACTED)
+  })
+})

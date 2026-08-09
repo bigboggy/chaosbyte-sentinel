@@ -227,7 +227,26 @@ const SECRET_PARENT =
  * whether the child looks like a word: lowercase letters only and short.
  */
 function looksLikeRouteName(segment: string): boolean {
-  return segment.length < 16 && /^[a-z][a-z-]*$/.test(segment)
+  if (segment.length < 16 && /^[a-z][a-z-]*$/.test(segment)) return true
+  /**
+   * A FILENAME IS NEVER THE SECRET — it is the thing being probed.
+   *
+   * Without this the parent rule blanked exactly the evidence the product
+   * exists to report: `/keys/backup.sql` became `/keys/[redacted]`, the
+   * sensitive-path table missed it, and a 16-request sweep under `/keys/` went
+   * from 60/critical/FIRED to 0/info/silent. Redaction had turned into an
+   * evasion primitive — an attacker only had to prefix their probe with a
+   * directory named `keys` or `token` to disappear.
+   *
+   * A leading dot (`.env`, `.git`) or a short alphabetic extension
+   * (`backup.sql`, `config.php`) is a filename. `hunter2` and `abc123` are not,
+   * and stay redacted. The value SHAPES still run afterwards either way, so a
+   * credential that happens to contain a dot is still caught.
+   */
+  return (
+    segment.length < 40 &&
+    /^\.?[a-z0-9][a-z0-9_-]*(\.[a-z0-9]{1,8})+$|^\.[a-z][a-z0-9-]*$/.test(segment)
+  )
 }
 
 // At least one a-f, or this also matches a 16-digit card number and pre-empts
@@ -305,6 +324,20 @@ export function redactPath(path: string): string {
       segment = `${segment.slice(0, queryAt)}?${REDACTED}`
       parts[i] = segment
       continue
+    }
+
+    /**
+     * A MATRIX SUFFIX IS NOT PART OF THE NAME. `/.env;jsessionid=abc` is a
+     * request for `/.env`, and `;a1b2c3` glued to any word made `looksOpaque`
+     * fire on the join — measured, a 40-word sweep lost `path_entropy` and fell
+     * from 56.6 to 30 purely because the paths had been blanked. Dropping the
+     * suffix before judging the segment keeps the name legible and takes the
+     * evasion with it.
+     */
+    const matrixAt = segment.indexOf(';')
+    if (matrixAt > 0) {
+      segment = segment.slice(0, matrixAt)
+      parts[i] = segment
     }
 
     // Named by its parent: `/pw/hunter2` is a credential, `/auth/login` is a
