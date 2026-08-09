@@ -233,3 +233,126 @@ describe('secret shapes cannot be stepped around', () => {
     expect(large / small).toBeLessThan(8)
   })
 })
+
+/**
+ * A VALUE CAN BE A DOCUMENT. Measured before this: 17 of 17 structured canaries
+ * left the machine, because REDACT_KEY reads the parameter's NAME and
+ * REDACT_VALUE matches the value against secret SHAPES, and neither sees a
+ * secret that is a FIELD.
+ */
+describe('secrets nested inside a structured value', () => {
+  const C = 'CB_PRIVACY_CANARY_7f3a91'
+  const value = (raw: string) => redactQuery(new URLSearchParams([['data', raw]])).data
+
+  const carriers: Array<[string, string]> = [
+    ['plain object', `{"username":"alice","password":"${C}"}`],
+    ['nested object', `{"user":{"credentials":{"password":"${C}"}}}`],
+    ['array of objects', `[{"token":"${C}"},{"ok":1}]`],
+    ['sensitive key over an array', `{"tokens":["${C}","b"]}`],
+    ['eight deep', `{"a":{"b":{"c":{"d":{"e":{"api_key":"${C}"}}}}}}`],
+    ['duplicate keys', `{"password":"safe","password":"${C}"}`],
+    ['escaped json in a string', `{"payload":"{\\"secret\\":\\"${C}\\"}"}`],
+    ['url-encoded', encodeURIComponent(`{"password":"${C}"}`)],
+    ['double url-encoded', encodeURIComponent(encodeURIComponent(`{"password":"${C}"}`))],
+    ['mixed case key', `{"PassWord":"${C}"}`],
+    ['whitespace around key', `{  "password"  :  "${C}"  }`],
+    ['mixed primitives', `{"n":1,"b":true,"z":null,"authorization":"${C}"}`],
+    ['form-encoded blob', `password=${C}&user=alice`],
+    ['prefixed json', `prefix{"password":"${C}"}`],
+    ['ssn', `{"ssn":"${C}"}`],
+    ['card', `{"card":"${C}"}`],
+    ['refresh_token', `{"refresh_token":"${C}"}`],
+  ]
+
+  it.each(carriers)('does not forward the canary: %s', (_name, raw) => {
+    expect(value(raw)).not.toContain(C)
+  })
+
+  /**
+   * MALFORMED IS NOT INNOCENT — a truncated document is exactly where a secret
+   * sits unexamined, and it is one character from valid.
+   */
+  it('redacts a structured value it cannot parse', () => {
+    expect(value(`{"password":"${C}"`)).toBe(REDACTED)
+    expect(value(`{"a":[1,2,`)).toBe(REDACTED)
+  })
+
+  /** And the evidence a customer is paying for must survive intact. */
+  it('leaves ordinary structured telemetry alone', () => {
+    expect(value('{"status":"open","page":2}')).toBe('{"status":"open","page":2}')
+    expect(value('[1,2,3]')).toBe('[1,2,3]')
+    expect(value('{"a":{"b":{"c":"d"}}}')).toBe('{"a":{"b":{"c":"d"}}}')
+    expect(value('hello world')).toBe('hello world')
+  })
+
+  /**
+   * The inspection runs inside the customer's process on a string the visitor
+   * sizes, so its cost must not follow that size.
+   */
+  it('costs the same whatever size the value is', () => {
+    const cost = (n: number) => {
+      const v = `{"x":"${'a'.repeat(n)}"}`
+      const started = performance.now()
+      value(v)
+      return performance.now() - started
+    }
+    const best = (n: number) => Math.min(cost(n), cost(n), cost(n))
+    best(1000)
+    const small = Math.max(best(2000), 0.05)
+    const large = best(256_000)
+    expect(large / small).toBeLessThan(8)
+  })
+})
+
+/**
+ * A PATH SEGMENT IS EVIDENCE OR IT IS A CREDENTIAL. Measured before the rule
+ * below, 9 of 11 credential shapes reached storage, the LLM prompt and outbound
+ * alert bodies intact.
+ */
+describe('credential-shaped path segments', () => {
+  const hidden: Array<[string, string]> = [
+    ['short hex under a named parent', '/reset/a1b2c3d4e5f6g7h8'],
+    ['padded base64', '/verify/dGhpc2lzYXNlY3JldA=='],
+    ['jwt-like', '/cb/eyJhbGciOiJIUzI1NiJ9.eyJzdWIiOiIxIn0.sig'],
+    ['mixed-class random', '/invite/Xk9mQ2vB7pLz'],
+    ['long hex', '/t/deadbeefdeadbeefdeadbeefdeadbeef'],
+    ['short word under /pw', '/pw/hunter2'],
+    ['short token under /token', '/token/abc123'],
+    ['short secret under /auth', '/auth/s3cr3t'],
+    ['magic link', '/magic/6c9f2a1etoksecretmagic'],
+    ['uuid under a named parent', '/reset/3f2504e0-4f89-11d3-9a0c-0305e82c3301'],
+    ['query smuggled into a segment', '/f/report.pdf?sig=abc'],
+  ]
+
+  it.each(hidden)('hides %s', (_name, path) => {
+    expect(redactPath(path)).toContain(REDACTED)
+  })
+
+  /**
+   * The other half, and the one that makes the rule worth having: the product's
+   * entire output is which paths were probed.
+   */
+  const kept = [
+    '/admin/login',
+    '/api/users',
+    '/wp-admin',
+    '/reset-password',
+    '/download/abc123',
+    '/.git/config',
+    '/api/v1/orders',
+    '/phpinfo.php',
+    '/.well-known/security.txt',
+    '/blog/why-we-rebuilt-search',
+    '/users/42/settings',
+    '/config.php.bak',
+    '/api/v1/users/550e8400-e29b-41d4-a716-446655440000',
+    // A named parent is a hint, not a licence to blank the next word.
+    '/auth/login',
+    '/auth/callback',
+    '/verify/email',
+  ]
+
+  it.each(kept)('keeps the evidence in %s', (path) => {
+    expect(redactPath(path)).toBe(path)
+  })
+})

@@ -193,12 +193,132 @@ function truncateNestedQuery(value: string): string | null {
  * are left alone: they are not secrets, and the detection engine collapses
  * them anyway.
  */
+/* -------------------------------------------------------------------------- */
+/* Credential-shaped path segments                                             */
+/* -------------------------------------------------------------------------- */
+
+/**
+ * A PATH SEGMENT IS EVIDENCE OR IT IS A CREDENTIAL, and the difference is
+ * decidable from two things: what the segment before it calls it, and whether
+ * it carries any information a person would recognise.
+ *
+ * `SECRET_SEGMENT` alone tested JWT prefixes, 40+ character runs and 32+ hex,
+ * which is the long tail and not the common case. Measured before this, 9 of 11
+ * credential shapes reached storage, the LLM prompt and outbound alert bodies
+ * intact: `/reset/a1b2c3d4e5f6g7h8`, `/pw/hunter2`, `/token/abc123`,
+ * `/auth/s3cr3t`, `/invite/Xk9mQ2vB7pLz`, a UUID, a padded base64 blob and a
+ * magic-link token among them.
+ *
+ * THE RULE IS DELIBERATELY NOT "REDACT ANYTHING LONG". The product's whole
+ * output is which paths were probed — `/admin/login`, `/wp-admin`, `/.git/config`,
+ * `/config.php.bak` — and a redactor that eats those has removed the finding
+ * along with the secret. So the same 12 evidence paths that passed before still
+ * pass unchanged.
+ */
+
+/** Segments whose CHILD is a credential by convention, not by shape. */
+const SECRET_PARENT =
+  /^(tokens?|auth|authorize|oauth|sso|key|keys|apikey|secret|secrets|pw|password|passwd|reset|invite|invitation|magic|verify|confirm|activate|activation|unsubscribe|session|sessions|otp|nonce|signature|sig)$/i
+
+/**
+ * A named parent is a strong hint, not a licence to blank the next word.
+ * `/auth/login`, `/auth/callback` and `/verify/email` are routes and are the
+ * evidence; `/pw/hunter2` and `/token/abc123` are not. The discriminator is
+ * whether the child looks like a word: lowercase letters only and short.
+ */
+function looksLikeRouteName(segment: string): boolean {
+  return segment.length < 16 && /^[a-z][a-z-]*$/.test(segment)
+}
+
+// At least one a-f, or this also matches a 16-digit card number and pre-empts
+// the Luhn check that exists to tell cards from order numbers.
+const HEX_SEGMENT = /^(?=.*[a-f])[0-9a-f]{16,}$/i
+const BASE64_PADDED = /^[A-Za-z0-9+/_-]{16,}={1,2}$/
+
+/** Alternations between digits and letters — random tokens have many, words none. */
+function classTransitions(segment: string): number {
+  let transitions = 0
+  for (let i = 1; i < segment.length; i++) {
+    const previous = /[0-9]/.test(segment[i - 1]!)
+    const current = /[0-9]/.test(segment[i]!)
+    if (previous !== current) transitions++
+  }
+  return transitions
+}
+
+/**
+ * Does this segment carry information, or is it an opaque handle?
+ *
+ * `why-we-rebuilt-search` is 21 characters and stays: no digits, no case
+ * mixing, no alternation. `Xk9mQ2vB7pLz` is 12 and goes: all three classes.
+ */
+const UUID_SEGMENT = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i
+
+function looksOpaque(segment: string): boolean {
+  /**
+   * A CANONICAL UUID IS A RESOURCE ID AND STAYS. `/api/v1/users/<uuid>` is the
+   * ordinary REST shape, the id is not a secret, and `normalizePath` collapses
+   * it anyway — the collector's own spec pins this and it is a product decision,
+   * not an oversight. Without the exemption the digit/letter alternation rule
+   * below eats every UUID in the corpus.
+   *
+   * A UUID that IS a credential arrives under a parent that says so —
+   * `/reset/<uuid>`, `/invite/<uuid>`, `/magic/<uuid>` — and SECRET_PARENT
+   * catches those before this function runs. THE RESIDUAL, stated rather than
+   * hidden: a share token like `/s/<uuid>`, whose parent names nothing, is
+   * kept. Closing it means either redacting resource ids or maintaining a list
+   * of every customer's share route, and neither is worth the evidence it costs.
+   */
+  if (UUID_SEGMENT.test(segment)) return false
+
+  /**
+   * A UUID IS NOT REDACTED HERE, deliberately. `/api/v1/users/<uuid>` is the
+   * canonical REST shape and the id is not a secret — the existing spec pins
+   * that, and `normalizePath` collapses it anyway. A UUID that IS a credential
+   * arrives as `/reset/<uuid>` or `/invite/<uuid>`, where SECRET_PARENT catches
+   * it. What is left uncovered is a share token under a parent that names
+   * nothing, e.g. `/s/<uuid>`; that is the price of keeping resource ids
+   * legible and it is stated rather than hidden.
+   */
+  if (HEX_SEGMENT.test(segment)) return true
+  if (segment.length >= 16 && BASE64_PADDED.test(segment)) return true
+  if (segment.length < 12) return false
+  if (classTransitions(segment) >= 4) return true
+  return /[a-z]/.test(segment) && /[A-Z]/.test(segment) && /[0-9]/.test(segment)
+}
+
 export function redactPath(path: string): string {
   if (path.indexOf('/') === -1) return path
   const parts = path.split('/')
   for (let i = 0; i < parts.length; i++) {
-    const segment = parts[i]
+    let segment = parts[i]
     if (!segment) continue
+
+    /**
+     * A QUERY STRING HIDING INSIDE A PATH SEGMENT. `redactPath` splits on '/',
+     * so `/f/report.pdf?sig=…` puts the whole query in the last segment, where
+     * none of the tests below can see it — the same blind spot `redactReferer`
+     * exists to cover, reached by a different route.
+     */
+    const queryAt = segment.search(/[?#]|%3f|%23/i)
+    if (queryAt !== -1) {
+      segment = `${segment.slice(0, queryAt)}?${REDACTED}`
+      parts[i] = segment
+      continue
+    }
+
+    // Named by its parent: `/pw/hunter2` is a credential, `/auth/login` is a
+    // route. See SECRET_PARENT.
+    const parent = i > 0 ? parts[i - 1] : undefined
+    if (parent && SECRET_PARENT.test(parent) && !looksLikeRouteName(segment)) {
+      parts[i] = REDACTED
+      continue
+    }
+
+    if (looksOpaque(segment)) {
+      parts[i] = REDACTED
+      continue
+    }
     // The VALUE shapes apply here too. They were applied to query values only,
     // so a credential was protected in `?key=` and stored in the clear one
     // character away in `/keys/<same value>` — `/u/john.doe@example.com`,
@@ -217,6 +337,176 @@ export function redactPath(path: string): string {
  * carried `?token=` is signal, and the value is the part that must not exist
  * here.
  */
+/* -------------------------------------------------------------------------- */
+/* Structured values                                                           */
+/* -------------------------------------------------------------------------- */
+
+/**
+ * A VALUE CAN BE A DOCUMENT, and until now nothing looked inside one.
+ *
+ * `REDACT_KEY` reads the parameter's name and `REDACT_VALUE` matches the value
+ * against secret SHAPES. Neither sees a secret that is a FIELD of the value:
+ * `?data={"username":"alice","password":"…"}` has an innocent name and a value
+ * matching no shape, so it was forwarded verbatim. Measured before this: 17 of
+ * 17 structured canaries left the machine, including plain objects, arrays of
+ * objects, eight-deep nesting, escaped JSON, and URL- and double-URL-encoded
+ * forms.
+ *
+ * Passing a query value as JSON is not exotic — it is how filters, table state
+ * and SPA route params are routinely carried.
+ *
+ * THE INSPECTION MUST NOT BECOME THE VULNERABILITY. This runs inside the
+ * customer's own process, on a string the visitor chooses the size and shape
+ * of, so every dimension is bounded: bytes before parsing, depth and node
+ * count while walking, and two decode rounds rather than a loop. Anything past
+ * a bound is redacted rather than explored, because "too big to check" and
+ * "safe" are not the same claim.
+ */
+const STRUCTURED_MAX_BYTES = 8192
+const STRUCTURED_MAX_DEPTH = 8
+const STRUCTURED_MAX_NODES = 512
+
+/** `{` or `[` first, ignoring leading space. Cheap enough to run on everything. */
+function looksStructured(value: string): boolean {
+  const first = value.trimStart()[0]
+  return first === '{' || first === '['
+}
+
+/**
+ * Up to two `decodeURIComponent` rounds.
+ *
+ * One covers `?data=%7B%22password%22…`, two cover the double-encoded form a
+ * proxy or a client-side router produces. Two rather than "until it stops
+ * changing", because that loop is a decompression bomb with extra steps.
+ */
+function decodeCandidates(raw: string): string[] {
+  const out = [raw]
+  let current = raw
+  for (let round = 0; round < 2; round++) {
+    if (!current.includes('%')) break
+    let next: string
+    try {
+      next = decodeURIComponent(current)
+    } catch {
+      break
+    }
+    if (next === current) break
+    out.push(next)
+    current = next
+  }
+  return out
+}
+
+/**
+ * Does this string NAME a sensitive field anywhere in it?
+ *
+ * The backstop for structured content this function cannot parse: a JSON
+ * document escaped inside a string, a fragment with a prefix glued to it, a
+ * form-encoded blob. Matching a `name:` or `name=` shape rather than the bare
+ * word keeps `?note=my password is weak` out of it while catching
+ * `{"password":"…"}` in any wrapping.
+ */
+const KEYISH = /["'[{,]?\s*\\?["']?([A-Za-z0-9_\-.]{1,64})\\?["']?\s*[:=]/g
+
+function mentionsSensitiveKey(value: string): boolean {
+  // Past the bound the honest answer is "cannot tell", and the safe reading of
+  // "cannot tell" is yes.
+  if (value.length > STRUCTURED_MAX_BYTES) return true
+  KEYISH.lastIndex = 0
+  for (let match = KEYISH.exec(value); match !== null; match = KEYISH.exec(value)) {
+    if (REDACT_KEY.test(match[1]!)) return true
+  }
+  return false
+}
+
+interface WalkState {
+  nodes: number
+  changed: boolean
+}
+
+function walkStructured(node: unknown, depth: number, state: WalkState): unknown {
+  if (state.nodes++ > STRUCTURED_MAX_NODES || depth > STRUCTURED_MAX_DEPTH) {
+    state.changed = true
+    return REDACTED
+  }
+
+  if (typeof node === 'string') {
+    // A string leaf can itself be a document — `{"payload":"{\"secret\":…}"}`
+    // is one escape away from the case above and must not be a way through.
+    if (isSecretValue(node) || mentionsSensitiveKey(node)) {
+      state.changed = true
+      return REDACTED
+    }
+    return node
+  }
+
+  if (Array.isArray(node)) return node.map((item) => walkStructured(item, depth + 1, state))
+
+  if (node !== null && typeof node === 'object') {
+    const out: Record<string, unknown> = {}
+    for (const [key, value] of Object.entries(node as Record<string, unknown>)) {
+      if (REDACT_KEY.test(key)) {
+        // The WHOLE subtree, not just a scalar: `{"credentials":{…}}` and
+        // `{"tokens":[…]}` are as sensitive as `{"token":"…"}`.
+        out[key] = REDACTED
+        state.changed = true
+      } else {
+        out[key] = walkStructured(value, depth + 1, state)
+      }
+    }
+    return out
+  }
+
+  return node
+}
+
+/**
+ * Inspect a value that carries structure. Returns the replacement, or null when
+ * the value is not structured and the caller should keep its own behaviour.
+ */
+export function redactStructuredValue(raw: string): string | null {
+  for (const candidate of decodeCandidates(raw)) {
+    if (!looksStructured(candidate)) continue
+
+    // Too large to parse within a bound we are willing to spend on a request
+    // path. Not an argument for sending it.
+    if (candidate.length > STRUCTURED_MAX_BYTES) return REDACTED
+
+    let parsed: unknown
+    try {
+      parsed = JSON.parse(candidate)
+    } catch {
+      /**
+       * MALFORMED IS NOT INNOCENT. A truncated or hand-mangled document is
+       * exactly where a secret sits unexamined, and `{"password":"…"` differs
+       * from valid JSON by one character. Refusing to guess means redacting.
+       */
+      return REDACTED
+    }
+
+    const state: WalkState = { nodes: 0, changed: false }
+    const walked = walkStructured(parsed, 0, state)
+    if (!state.changed) return null
+
+    try {
+      return JSON.stringify(walked)
+    } catch {
+      return REDACTED
+    }
+  }
+
+  /**
+   * Not structured at any decoding. It may still be a document wearing a prefix
+   * or form-encoded credentials — but if it carries its own QUERY STRING, the
+   * caller's `truncateNestedQuery` already removes the secret while keeping the
+   * page it points at, and `/reset-password?[redacted]` is worth more than
+   * `[redacted]`. Only reach for the whole-value redaction when nothing else
+   * will.
+   */
+  if (NESTED_QUERY.test(raw)) return null
+  return mentionsSensitiveKey(raw) ? REDACTED : null
+}
+
 export function redactQuery(
   input: Record<string, string> | URLSearchParams
 ): Record<string, string> {
@@ -268,7 +558,11 @@ export function redactQuery(
       // judged on a truncated string.
       out.set(key, REDACTED)
     } else {
-      out.set(key, truncateNestedQuery(value) ?? value)
+      // Structured content is inspected before anything else, because the
+      // name-and-shape tests above cannot see a secret that is a FIELD.
+      const structured = redactStructuredValue(rawText)
+      if (structured !== null) out.set(key, clip(structured, FIELD_CAPS.queryValueLen) ?? REDACTED)
+      else out.set(key, truncateNestedQuery(value) ?? value)
     }
     count++
   }
