@@ -34,7 +34,7 @@ const REDACT_VALUE: RegExp[] = [
   /\b(sk|pk|rk)_(live|test)_[A-Za-z0-9]{16,}\b/i,
   /\bAKIA[0-9A-Z]{16}\b/,
   /\bgh[pousr]_[A-Za-z0-9]{20,}\b/,
-  /[A-Za-z0-9._%+-]+@[A-Za-z0-9.-]+\.[A-Za-z]{2,}/,
+  /[A-Za-z0-9._%+-]+@[A-Za-z0-9-]+(?:\.[A-Za-z0-9-]+)*\.[A-Za-z]{2,}/,
   /\b\d{3}-\d{2}-\d{4}\b/,
 ]
 
@@ -104,11 +104,35 @@ export function clip(value: unknown, max: number): string | undefined {
   return trimmed.length > max ? trimmed.slice(0, max) : trimmed
 }
 
+/**
+ * How much of a value the secret shapes may look at.
+ *
+ * Matching moved from the CLIPPED value to the RAW one so a secret sitting past
+ * the clip point could still be caught. Raw also means untrimmed and unbounded,
+ * and both of those bit:
+ *
+ *   UNTRIMMED — the two highest-value shapes are `^`-anchored, so one leading
+ *   space defeated them. Measured on the shipped build: `?next=<JWT>` redacted,
+ *   `?next=%20<JWT>` transmitted the bearer token verbatim.
+ *
+ *   UNBOUNDED — the email shape backtracked quadratically on a long value.
+ *   Measured against the same input: 1 KB 5.8 ms, 4 KB 82 ms, 16 KB 915 ms,
+ *   32 KB 3.4 s, a clean 4x per doubling. That runs inside the CUSTOMER's Node
+ *   process, so one crafted query string froze their whole server. The build
+ *   before this diff clipped first and stayed flat at ~0.2 ms.
+ *
+ * The email shape is now unambiguous as well, so the bound is belt to its
+ * braces rather than the only thing holding the cost down.
+ */
+const SECRET_SCAN_MAX = 2048
+
 function isSecretValue(value: string): boolean {
+  const trimmed = value.trim()
+  const scanned = trimmed.length > SECRET_SCAN_MAX ? trimmed.slice(0, SECRET_SCAN_MAX) : trimmed
   for (const pattern of REDACT_VALUE) {
-    if (pattern.test(value)) return true
+    if (pattern.test(scanned)) return true
   }
-  return looksLikeCard(value)
+  return looksLikeCard(scanned)
 }
 
 /**

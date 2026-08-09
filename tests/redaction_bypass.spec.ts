@@ -193,3 +193,43 @@ describe('response table: Retry-After cannot silence a collector indefinitely', 
     expect(decideFromResponse(429, headers({ 'retry-after': '30' })).retryAfterMs).toBe(30_000)
   })
 })
+
+/**
+ * Two ways the value-shape list was stepped around, both found at the release
+ * gate and both live in the artifact production was serving.
+ */
+describe('secret shapes cannot be stepped around', () => {
+  const JWT = 'eyJhbGciOiJIUzI1NiIsInR5cCI6IkpXVCJ9.eyJzdWIiOiIxMjM0NTY3ODkwIn0.abcdefghijklmnop'
+  const value = (raw: string) => redactQuery(new URLSearchParams([['next', raw]])).next
+
+  /**
+   * `^ey…` is anchored and matching moved to the RAW value, which `clip()` used
+   * to trim on its behalf. Measured on the shipped build: `?next=<JWT>` was
+   * redacted and `?next=%20<JWT>` sent the bearer token to us in clear.
+   */
+  it('is not defeated by whitespace in front of the secret', () => {
+    expect(value(JWT)).toBe(REDACTED)
+    expect(value(` ${JWT}`)).toBe(REDACTED)
+    expect(value(`\t${JWT}`)).toBe(REDACTED)
+    expect(value(`\n  ${JWT}`)).toBe(REDACTED)
+  })
+
+  /**
+   * The email shape backtracked quadratically once it saw unclipped input, and
+   * this code runs inside the CUSTOMER's server. Measured before the fix:
+   * 1 KB 5.8 ms, 4 KB 82 ms, 16 KB 915 ms, 32 KB 3.4 s — a clean 4x per
+   * doubling, from one query string a visitor chooses the length of.
+   */
+  it('costs the same whatever length the attacker picks', () => {
+    const cost = (n: number) => {
+      const v = 'a.'.repeat(n / 2) + '@' + 'b.'.repeat(n / 2)
+      const started = performance.now()
+      value(v)
+      return performance.now() - started
+    }
+    cost(500)
+    const small = Math.max(cost(2000), 0.05)
+    const large = cost(32_000)
+    expect(large / small).toBeLessThan(8)
+  })
+})
