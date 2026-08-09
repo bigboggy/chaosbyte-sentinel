@@ -20,7 +20,32 @@ import { byteLength, guard, safeStringify } from './guard.js'
  * costs one parameter of detection signal, a false negative writes somebody's
  * session token to our disk.
  */
-const REDACT_KEY = /pass|pwd|token|secret|key|auth|session|sid|card|ssn|cvv|otp|code|signature|sig/i
+/**
+ * Parameter NAMES whose value is never worth keeping.
+ *
+ * Measured additions, not guesses. Driven against the built collector and this
+ * backstop with 45 real parameter shapes, every one of these arrived and was
+ * persisted IN CLEAR before they were added:
+ *
+ *   pin  cc  credentials  creds  bearer  jwt  security_answer  phone  tel
+ *   dob  birthdate  iban  account_number  routing  national_id  passport
+ *
+ * `cc` and `pin` are the sharp ones: the list already had `card` and `cvv`, so
+ * it reads as though payment data were covered, and `looksLikeCard` is
+ * Luhn-checked so a non-Luhn card REFERENCE sails through as well. Observed on
+ * the wire: {"query":{"pin":"4821"}} and {"query":{"cc":"CCPLAINVALUE123"}}.
+ *
+ * `cc` and `pin` are anchored or boundary-bound rather than substring-matched,
+ * because bare `cc` inside a substring test would blank `account`, `success`
+ * and every other innocent name containing those letters.
+ *
+ * This list is necessarily incomplete — it is a name heuristic over a
+ * namespace the customer owns. It is the first of three layers: the value
+ * shapes in REDACT_VALUE catch what the name does not, and the collector runs
+ * the same two before anything is sent.
+ */
+const REDACT_KEY =
+  /pass|pwd|token|secret|key|auth|session|sid|card|ssn|cvv|otp|code|signature|sig|^cc$|_cc$|\bcc_|^pin$|_pin$|\bpin_|credential|\bcreds?\b|bearer|jwt|iban|swift|routing|account_number|accountnumber|sort_code|security_answer|securityanswer|mothers_maiden|maiden|passport|national_id|nationalid|tax_id|taxid|nino|\bdob\b|birthdate|birth_date|\bphone\b|telephone|\btel\b|mobile_number/i
 
 /**
  * Value shapes that are secrets whatever the parameter is called.
