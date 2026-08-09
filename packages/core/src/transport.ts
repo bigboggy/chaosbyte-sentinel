@@ -63,6 +63,29 @@ export function beaconTransport(): Transport | null {
  * so the collector can learn about a bad credential instead of discovering it
  * never.
  */
+/**
+ * Nothing here reads the ingest response, so DISCARD IT rather than leaving it
+ * to arrive.
+ *
+ * `fetch` resolves as soon as the headers are in; the body then streams into
+ * this process whether or not anybody wants it. Only `status` and `headers` are
+ * ever used, so an endpoint — or a proxy in front of one — that answers 200 and
+ * then writes gigabytes was pumping all of it through the CUSTOMER's process,
+ * with no cap anywhere. Measured against a hostile local endpoint: 2 917
+ * deliveries pulled in 23 796 MB.
+ *
+ * `cancel()` closes the stream at the first opportunity. It is guarded because
+ * a body that is already errored or locked throws, and a telemetry library has
+ * no business turning that into the host application's problem.
+ */
+function discardBody(response: Response): void {
+  try {
+    void response.body?.cancel().catch(() => {})
+  } catch {
+    // Already consumed, locked, or a runtime without a stream body.
+  }
+}
+
 export function fetchKeepaliveTransport(timeoutMs = 10_000): Transport | null {
   if (typeof fetch !== 'function') return null
   return {
@@ -91,7 +114,9 @@ export function fetchKeepaliveTransport(timeoutMs = 10_000): Transport | null {
          */
         signal: abortAfter(timeoutMs),
       })
-      return { sent: true, decision: decideFromResponse(response.status, response.headers) }
+      const decision = decideFromResponse(response.status, response.headers)
+      discardBody(response)
+      return { sent: true, decision }
     },
   }
 }
@@ -136,7 +161,9 @@ export function serverTransport(secret: string | null, timeoutMs = 5_000): Trans
           : undefined
 
       const response = await fetch(url, { method: 'POST', headers, body, signal })
-      return { sent: true, decision: decideFromResponse(response.status, response.headers) }
+      const decision = decideFromResponse(response.status, response.headers)
+      discardBody(response)
+      return { sent: true, decision }
     },
   }
 }

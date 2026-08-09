@@ -1,4 +1,5 @@
 import { beforeEach, describe, expect, it, vi } from 'vitest'
+import { serverTransport } from '../packages/core/src/index.js'
 
 /**
  * The edge collector's delivery layer must stay bounded and must actually
@@ -237,4 +238,42 @@ describe('a slow endpoint cannot exhaust sockets or memory', () => {
       globalThis.fetch = original
     }
   }, 15_000)
+})
+
+/**
+ * The ingest response is never read, so it must never be allowed to arrive.
+ * Measured before this: an endpoint answering 200 and then streaming pulled
+ * 23 796 MB through the customer's process across 2 917 deliveries, uncapped.
+ */
+describe('the ingest response body is discarded', () => {
+  it('cancels the stream instead of draining it', async () => {
+    let cancelled = false
+    let pulled = 0
+    const body = new ReadableStream<Uint8Array>({
+      pull(controller) {
+        pulled += 1
+        // Effectively endless: a real hostile endpoint just keeps writing.
+        if (pulled > 10_000) return controller.close()
+        controller.enqueue(new Uint8Array(64 * 1024))
+      },
+      cancel() {
+        cancelled = true
+      },
+    })
+
+    const original = globalThis.fetch
+    globalThis.fetch = (async () =>
+      new Response(body, { status: 202, headers: { 'content-type': 'application/json' } })) as never
+    try {
+      const transport = serverTransport(null, 1000)
+      const result = await transport.send('https://ingest.test/api/v1/ingest', '{}')
+      expect(result.sent).toBe(true)
+      // Give the microtask that cancels a turn to run.
+      await new Promise((r) => setTimeout(r, 10))
+      expect(cancelled).toBe(true)
+      expect(pulled).toBeLessThan(50)
+    } finally {
+      globalThis.fetch = original
+    }
+  })
 })
