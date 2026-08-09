@@ -16,7 +16,7 @@ import {
   type HeaderOrderSource,
   type TrafficEvent,
 } from '@chaosbyte/core'
-import { DEFAULT_HEADER_ORDER_HEADER, type SentinelOptions } from './index.js'
+import { type SentinelOptions } from './index.js'
 
 /**
  * Generic Node / Express collector.
@@ -101,7 +101,8 @@ export function createNodeMiddleware(options: SentinelOptions) {
       const names: string[] = []
       let headerOrder: HeaderOrderSource = 'wire'
 
-      const upstream = headers.get(options.headerOrderHeader ?? DEFAULT_HEADER_ORDER_HEADER)
+      // OPT-IN ONLY. See `SentinelOptions.headerOrderHeader`.
+      const upstream = options.headerOrderHeader ? headers.get(options.headerOrderHeader) : null
       if (upstream) {
         // An upstream that normalises headers has already destroyed the order
         // we would read below, so its own record of it is the better source.

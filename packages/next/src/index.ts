@@ -16,6 +16,9 @@ import {
   serverTransport,
   FIELD_CAPS,
   MAX_BATCH_EVENTS,
+  // Imported rather than redeclared: the two collector shapes must not drift
+  // apart on how much they are willing to hold.
+  QUEUE_CAPACITY,
   type HeaderOrderSource,
   type IngestBatch,
   type TrafficEvent,
@@ -105,6 +108,25 @@ export interface SentinelOptions {
    * The only way a hosted-Next customer gets `tool_fingerprint` at all, because
    * the runtime cannot produce wire order itself. One line in nginx/Caddy or a
    * CDN worker produces it; events then carry `headerOrder: 'proxy'`.
+   *
+   * OPT-IN, AND UNSET BY DEFAULT — deliberately, and this is a change. The
+   * collectors used to fall back to `DEFAULT_HEADER_ORDER_HEADER` and read
+   * `x-cb-header-order` off every inbound request whether or not the customer
+   * had configured a proxy to write it. The name is published in this
+   * package's README, nothing checked that the value came from a trusted
+   * upstream, and the contents are pushed straight into `headerNames` and
+   * stamped `headerOrder: 'proxy'`.
+   *
+   * So any visitor could send the header and choose their own fingerprint:
+   * erase the real wire order that `tool_fingerprint` matches against, mint a
+   * fresh identity per request, or wear another client's fingerprint. It also
+   * put a VALUE from the request into `headerNames`, which the package
+   * otherwise guarantees never happens.
+   *
+   * Setting this is now an explicit statement that a trusted upstream writes
+   * the header and that untrusted requests cannot reach the app carrying it —
+   * the same assumption `trustedProxyHops` already asks the customer to make
+   * about `X-Forwarded-For`.
    */
   headerOrderHeader?: string
   /**
@@ -114,7 +136,15 @@ export interface SentinelOptions {
    * on-`next` property: a collector that imports the framework it instruments
    * cannot also be the Express collector, and pins a peer version for no gain.
    */
-  after?: (fn: () => void) => void
+  /**
+   * The callback may return a promise, and MUST be allowed to.
+   *
+   * This was typed `() => void`, which is the signature that made the delivery
+   * bug invisible: handing back a promise looked like a type error, so the
+   * implementation dropped it with `void run()` and Next awaited nothing. Next's
+   * own `after` accepts `() => void | Promise<void>` and awaits what it gets.
+   */
+  after?: (fn: () => void | Promise<void>) => void
   /**
    * Propagate a correlation id to the render layer so a deferred 401/403/404
    * can be rejoined to the request that produced it. Requires `nextResponse`.
@@ -187,7 +217,10 @@ const buildEvent = guard(
     const names: string[] = []
     let headerOrder: HeaderOrderSource = 'sorted'
 
-    const upstream = request.headers.get(options.headerOrderHeader ?? DEFAULT_HEADER_ORDER_HEADER)
+    // OPT-IN ONLY. See `SentinelOptions.headerOrderHeader`.
+    const upstream = options.headerOrderHeader
+      ? request.headers.get(options.headerOrderHeader)
+      : null
     if (upstream) {
       attempt('next.headerOrderHeader', () => {
         for (const name of upstream.split(',')) names.push(name)
@@ -299,6 +332,22 @@ let stopped = false
 let holdUntil = 0
 
 /**
+ * Outbound deliveries currently open from this isolate.
+ *
+ * The breaker above closes the common case — a total outage — but it arms only
+ * after a send has FAILED, and a transport timeout is several seconds long. In
+ * the window before the first failure resolves, a busy route with the default
+ * coalescing threshold of one opens a socket per inbound request with nothing
+ * counting them. This is the hard ceiling: past it a batch is dropped rather
+ * than queued, because queueing is what turns a slow endpoint into the host
+ * application's memory problem.
+ */
+let inFlight = 0
+
+/** Sockets this collector may hold open at once. */
+const MAX_IN_FLIGHT = 6
+
+/**
  * (rid, status) pairs already reported by this isolate.
  *
  * The render layer is not a place where "runs once per request" holds. On
@@ -344,13 +393,30 @@ async function deliver(events: TrafficEvent[], options: SentinelOptions): Promis
 
   let result
   try {
+    inFlight++
     result = await transport.send(options.endpoint, body)
   } catch {
-    // At-most-once. A dropped batch is data we no longer have; a retry loop
-    // inside a customer's request path would be worse. A network failure is
-    // not evidence about the credential, so it does not arm the breaker here —
-    // the endpoint may simply be briefly unreachable.
+    /**
+     * ARM THE BREAKER. This used to return without touching `holdUntil`, on
+     * the reasoning that "a network failure is not evidence about the
+     * credential". True, and beside the point: it is the strongest available
+     * evidence that the NEXT attempt will fail too.
+     *
+     * Without it, and with the default coalescing threshold of one, an ingest
+     * outage meant one outbound socket per inbound request for as long as the
+     * outage lasted, each held open until the transport timeout. Driven inside
+     * a `ulimit -n 1024` process that reached EMFILE, at which point the host
+     * application's own database connections started failing — telemetry
+     * taking down the customer's site, which is the one outcome this package
+     * exists to make impossible.
+     *
+     * A flat minute, matching the `backoff` arm below and for the same reason:
+     * there is no durable failure count across isolates to escalate.
+     */
+    holdUntil = now() + 60_000
     return
+  } finally {
+    inFlight--
   }
 
   const { action, retryAfterMs } = result.decision
@@ -401,9 +467,19 @@ function schedule(
     // a duplicated batch corrupts exactly the rate-shaped signals the product
     // depends on.
     attempt('next.schedule.after', () => {
-      options.after?.(() => {
-        void run()
-      })
+      /**
+       * RETURN the promise. `void run()` handed Next a callback that returns
+       * `undefined`, and Next's AfterContext does `await callback()` — so it
+       * awaited nothing, `onIdle()` resolved immediately, and the platform's
+       * `waitUntil` settled before the ingest POST had left the machine. On a
+       * long-lived server the request finished anyway and the bug was
+       * invisible; on a serverless target the invocation is frozen or killed at
+       * that point, so tier 2 — the actual product — delivered nothing at all
+       * and reported no error. Measured against real Next 15: waitUntil
+       * resolved at 10 ms with zero ingest hits; the POST only arrived at
+       * 1511 ms, and only because the harness process happened to stay alive.
+       */
+      options.after?.(() => run())
     })
     return
   }
@@ -424,7 +500,30 @@ function drain(options: SentinelOptions, fetchEvent?: FetchEventLike): void {
     pending = []
     return
   }
+  /**
+   * TRIM WHILE HELD, rather than returning and letting the buffer grow.
+   *
+   * This returned early and `recordRequest`/`reportStatus` kept pushing, so
+   * `pending` had no cap of any kind — no event count, no byte budget, no age.
+   * The core `EventQueue` has had a 500-event ring since the beginning; this
+   * shape was written separately and never got one. The hold that exposes it is
+   * not exotic either: the API's own daily-quota response asks for silence
+   * until the next UTC day, so a customer who exhausts their quota at 01:00
+   * buys 23 hours of unbounded accumulation inside their own web server.
+   * Measured at ~395 B/event: 400k events, 151 MB of RSS, still climbing.
+   *
+   * Oldest-out, matching `EventQueue.push`, and for the same reason: a detector
+   * needs the recent traffic, and dropping the newest goes blind exactly when
+   * the site is busiest.
+   */
+  if (pending.length > QUEUE_CAPACITY) {
+    pending = pending.slice(pending.length - QUEUE_CAPACITY)
+  }
   if (now() < holdUntil) return
+
+  // A slow endpoint must not become an unbounded socket count. Events stay
+  // buffered (bounded above) and the next request drains them.
+  if (inFlight >= MAX_IN_FLIGHT) return
 
   const threshold = options.batch?.maxEvents ?? 1
   if (pending.length < threshold) return

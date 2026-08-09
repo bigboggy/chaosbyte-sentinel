@@ -107,8 +107,41 @@ describe('tier 2 declares its header-order provenance', () => {
     expect(event.headerNames).toEqual(['accept', 'host', 'user-agent'])
   })
 
-  it('the proxy escape hatch restores real order and says `proxy`', async () => {
+  /**
+   * The escape hatch is OPT-IN, and this pair of tests is the reason.
+   *
+   * The collectors used to read `x-cb-header-order` off every inbound request
+   * whether or not a proxy had been configured to write it. The name is
+   * published in this package's README and nothing checked the hop it came
+   * from, so any visitor could hand the collector its own fingerprint: erase
+   * the wire order `tool_fingerprint` matches on, mint a fresh identity per
+   * request, or wear somebody else's. It also put a header VALUE into
+   * `headerNames`, which this package otherwise guarantees never happens.
+   */
+  it('ignores the order header when the customer has not configured one', async () => {
     const middleware = createMiddleware(OPTIONS)
+    middleware({
+      method: 'GET',
+      url: 'https://site.test/probe',
+      headers: new Headers([
+        ['host', 'site.test'],
+        ['user-agent', 'curl/8.5.0'],
+        ['accept', '*/*'],
+        [DEFAULT_HEADER_ORDER_HEADER, 'sec-ch-ua,accept-language,forged'],
+      ]),
+    })
+    await tick()
+
+    const event = sent[0]!.events[0]!
+    expect(event.headerOrder).toBe('sorted')
+    expect(event.headerNames).not.toContain('forged')
+  })
+
+  it('the proxy escape hatch restores real order and says `proxy` when opted in', async () => {
+    const middleware = createMiddleware({
+      ...OPTIONS,
+      headerOrderHeader: DEFAULT_HEADER_ORDER_HEADER,
+    })
     middleware({
       method: 'GET',
       url: 'https://site.test/probe',
